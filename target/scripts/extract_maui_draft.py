@@ -232,12 +232,14 @@ def key_handlers(unit):
     """コードビハインドの PdaKey.Fn の case から、押したときに呼ばれるコマンド名（または await するメソッド名）を拾う。
 
     WHY: F キー押下は XAML のイベントに出ない。_MAUI.md §1 の動作の語（F キー押下）に当てるため、コードビハインドを読む。
-    キーの直後の行から、次の case・default・switch の閉じ括弧・次のメンバーに当たるまでの間で最初に見つかった呼出を、そのキーの操作先とする。
-    本体の中の if や break では止めない(出荷準備の F3 は if の後に呼ぶ)。
+    キーの直後の行から、次の case・default・switch の閉じ括弧・次のメンバーに当たるまでの間を読む。
+    コマンドの Execute を優先し、無ければ await の呼出。同じ種類が複数あれば最後のもの（確定は後ろに来るため）。
+    本体の中の if や break では止めない(出荷準備の F3 は if の後に呼ぶ)。同じ行に次の PdaKey が続くときは、その手前までを読む。
     呼出元: build_rows()。呼出先: なし。
     戻り: [(キー名, 呼出し名, 行番号)]。
     """
     key_re = re.compile(r"PdaKey\.(F\d+)\b")
+    pk_re = re.compile(r"PdaKey\.\w+")
     cmd_re = re.compile(r"\b(\w+Command)\.Execute\(")
     await_re = re.compile(r"\bawait\s+(\w+)\(")
     stop_re = re.compile(r"\s*(case\s|default\s*:)|\s{0,8}\}|\s{0,8}(private|public|protected|internal)\s")
@@ -245,13 +247,19 @@ def key_handlers(unit):
     for i, l in enumerate(lines):
         for m in key_re.finditer(l):
             window = [l[m.end():]] + lines[i + 1:i + 12]
+            cmds, awaits = [], []
             for j, text in enumerate(window):
                 if j > 0 and stop_re.match(text):
                     break
-                c = cmd_re.search(text) or await_re.search(text)
-                if c:
-                    out.append((m.group(1), c.group(1), i + 1 + j))
-                    break
+                nxt = pk_re.search(text) if j == 0 else None
+                if nxt:
+                    text = text[:nxt.start()]
+                cmds += [(c.group(1), i + 1 + j) for c in cmd_re.finditer(text)]
+                awaits += [(a.group(1), i + 1 + j) for a in await_re.finditer(text)]
+            pick = cmds or awaits
+            if pick:
+                name, line = pick[-1]
+                out.append((m.group(1), name, line))
     return out
 
 
