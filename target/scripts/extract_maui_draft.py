@@ -121,6 +121,30 @@ def xaml_items(path):
     return items
 
 
+def xaml_bindings(path):
+    """XAML の全要素の全属性のうち、値が {Binding で始まるものを文書順の一覧にする。
+
+    目的: 画面項目が参照するバインディング名を、XAML から機械的に集める。
+    WHY: 読めない Binding 式は名前が決まらないので除く。行番号は ET が持たないので、xaml_items と同じく値を含む最初の行にする。
+    呼出先: read_lines・ET・local_name・X_NAME。この変更では既存の経路(main など)には接続していない。
+    """
+    text = read_lines(path)
+    root = ET.parse(path).getroot()
+    items = []
+    for el in root.iter():
+        for value in el.attrib.values():
+            if not value.startswith("{Binding"):
+                continue
+            # WHY: Path= を先に見る。{Binding X} の直書きは Source= などを含むと名前が読めないので、末尾が , か } の語だけを取る
+            m = re.search(r"Path=([^,}\s]+)", value) or re.match(r"\{Binding\s+([A-Za-z_][\w.\[\]]*)\s*(?:,|\})", value)
+            if m is None:
+                continue
+            line = next((i for i, l in enumerate(text, 1) if f'"{value}"' in l), 0)
+            items.append({"path": m.group(1), "element": local_name(el.tag), "name": el.attrib.get(X_NAME),
+                          "line": line, "display": el.attrib.get("Text", "")})
+    return items
+
+
 def find_methods(units, name):
     """名前が一致するメソッドを (unit, method) の一覧で返す。呼出元: flows_of()。"""
     return [(u, m) for u in units for m in u["methods"] if m["name"] == name]
@@ -215,6 +239,123 @@ def request_items(body):
             notes.append("for 反復（件数不明）")
 
 
+def model_layout(xcs_path):
+    """ParseServerResponse の本体から、項目ごとの電文の欄の添字(f[N] の N)を集める。
+
+    目的: 応答の電文を読む式から、各項目が何番目の欄かを機械的に得る。
+    WHY: 欄の番号は式中の f[N] に出る。項目が中間変数を経由するときは、その変数の添字も1段だけ取り込む。
+    呼出先: load_cs_units・body_end。呼出元は本変更では未接続。
+    戻り値: {'method', 'props', 'exprs'}。対象のメソッドが無ければ None。
+    """
+    unit = load_cs_units([xcs_path])[0]
+    m = next((x for x in unit["methods"] if x["name"].startswith("ParseServerResponse")), None)
+    if m is None:
+        return None
+    lines = unit["lines"][m["line"] - 1:body_end(unit, m)]
+    exprs, direct = {}, {}
+    for l in lines:
+        mm = re.search(r"(\w+)\s*=\s*(.*)", l)
+        if mm and re.search(r"f\[\d+\]", mm.group(2)):
+            exprs.setdefault(mm.group(1), mm.group(2))
+            direct.setdefault(mm.group(1), set()).update(int(n) for n in re.findall(r"f\[(\d+)\]", mm.group(2)))
+    props = {}
+    for name, expr in exprs.items():
+        idx = set(direct[name])
+        for w in re.findall(r"\w+", expr):
+            if w != name and w in direct:
+                idx |= direct[w]
+        if idx:
+            props[name] = sorted(idx)
+    return {"method": m["name"], "props": props, "exprs": {k: exprs[k] for k in props}}
+
+
+def vm_assignments(units):
+    """各 unit の代入文(先頭が var でないもの)を、名前から式の一覧に引けるようにする。
+
+    目的: ViewModel の「項目 = 式」の代入から、式が参照する欄の名前を追えるようにする。
+    WHY: 同じ名前が複数箇所で代入されうるので、全部の式を残す。var 宣言は除く(型付きの局所変数の宣言で、項目への代入ではないため)。
+    呼出先: なし(正規表現のみ)。呼出元は本変更では未接続。
+    """
+    assigns = {}
+    for unit in units:
+        for line in unit["lines"]:
+            mm = re.match(r"^\s*(?:[\w.\[\]]+\.)?(\w+)\s*=\s*(?!=)(.+?)\s*;\s*$", line)
+            if mm and not line.lstrip().startswith("var "):
+                assigns.setdefault(mm.group(1), []).append(mm.group(2))
+    return assigns
+
+
+def bind_fields(path, layout, assigns):
+    """Binding 式 path が指す項目から、電文のプロパティ名のリストを返す。
+
+    目的: 画面の Binding が、どの電文プロパティを使うかを決める。
+    WHY: Binding の先頭語が代入で別の式に変わることがあるので、その式の .Name を1段だけ見る。
+    呼出先: なし。呼出元は本変更では未接続。戻り値は layout['props'] にある名前だけ。対応が無ければ []。
+    """
+    base = re.sub(r"\[[^\]]*\]$", "", path.rsplit(".", 1)[-1])
+    if base in assigns:
+        out = []
+        for expr in assigns[base]:
+            for w in re.findall(r"\.(\w+)", expr):
+                if w in layout["props"] and w not in out:
+                    out.append(w)
+        return out
+    if "." in path and base in layout["props"]:
+        return [base]
+    return []
+
+
+def destination_pages(units, xaml_files):
+    """画面のコード(units)が GoToAsync(AppRoutes.X) で遷移する先の Page の XAML のパスを返す(自画面は除く)。
+
+    目的: 応答の値が遷移先の画面に表示される場合も、Binding を辿れるようにする。
+    WHY: 経路名 X と Page の対応は AppShell.xaml.cs の Routing.RegisterRoute(AppRoutes.X, typeof(YPage)) にあるので、
+    それを読んで Views/YPage.xaml に結ぶ。XAML の親フォルダ(Views の親)を MAUI プロジェクトの根とみなす(page_sources と同じ)。
+    呼出元: build_rows()。呼出先: read_lines()。見つからなければ []。
+    """
+    if not xaml_files:
+        return []
+    own = {os.path.abspath(p) for p in xaml_files}
+    root = os.path.dirname(os.path.dirname(os.path.abspath(xaml_files[0])))
+    shell = os.path.join(root, "AppShell.xaml.cs")
+    if not os.path.isfile(shell):
+        return []
+    pages = dict(re.findall(r"RegisterRoute\(\s*AppRoutes\.(\w+)\s*,\s*typeof\((\w+)\)\s*\)", "\n".join(read_lines(shell))))
+    out = []
+    for u in units:
+        for route in re.findall(r"GoToAsync\(\s*AppRoutes\.(\w+)", "\n".join(u["lines"])):
+            path = os.path.join(root, "Views", pages.get(route, "") + ".xaml")
+            if route in pages and os.path.isfile(path) and path not in own and path not in out:
+                out.append(path)
+    return out
+
+
+def response_fields_of(layout, sources):
+    """応答の電文の欄(f[N])→ Model のプロパティ→ VM の代入式→ XAML の Binding を、プロパティごとに1行で返す。
+
+    目的: 応答側の画面対応を決定的に出す。pos は model_layout の props にある f[N] の N(整数の昇順リスト)で、
+    bind_fields の対象と同じ添字。Binding が無いプロパティも bindings を空にして残し、画面に出ない欄を見落とさせない。
+    WHY: 同じプロパティを複数の Binding が指すことがあるので、bindings は配列にする。
+    sources は [(screen, bindings, assigns)]。screen が None の組は呼出元の画面で、キー screen を付けない。
+    遷移先の画面の組は screen に遷移先の XAML のファイル名を入れ、各 Binding に screen を載せる。
+    呼出元: build_rows()。呼出先: bind_fields()。layout が None なら []。
+    """
+    if not layout:
+        return []
+    by_prop = {p: [] for p in layout["props"]}
+    for screen, bindings, assigns in sources:
+        for b in bindings:
+            base = re.sub(r"\[[^\]]*\]$", "", b["path"].rsplit(".", 1)[-1])
+            for p in bind_fields(b["path"], layout, assigns):
+                hit = {"path": b["path"], "element": b["element"], "name": b["name"], "line": b["line"],
+                       "vm_expr": list(assigns.get(base, []))}
+                if screen:
+                    hit["screen"] = screen
+                by_prop[p].append(hit)
+    return [{"pos": layout["props"][p], "prop": p, "model_expr": layout["exprs"][p], "bindings": by_prop[p]}
+            for p in sorted(layout["props"], key=lambda k: layout["props"][k])]
+
+
 def uploads_in(unit, m):
     """メソッド m の本体にある UploadThenDownloadAsync 呼出を、流れ名(flow)と出典つきで返す。"""
     end = body_end(unit, m)
@@ -227,6 +368,7 @@ def uploads_in(unit, m):
             a = u["firstArg"]
             lit = re.fullmatch(r'"([^"\\]*)"', a)
             flow, label, fields, notes = (lit.group(1) if lit else None), None, [], []
+            layout = None  # 応答の電文の欄の対応(model_layout)。build_rows が XAML・VM と突き合わせて response_fields にする
             # (a) a が v.ToSV2PDAString()、(b) a が1語の変数 r で var r = v.ToSV2PDAString(); なら v を取る
             hit = re.fullmatch(r"(\w+)\.ToSV2PDAString\(\)", a)
             if not hit and re.fullmatch(r"\w+", a):
@@ -247,6 +389,7 @@ def uploads_in(unit, m):
                     c = re.search(r'const\s+string\s+' + label + r'\s*=\s*"(\d\d)"\s*;', "\n".join(read_lines(pa)))
                     flow = c.group(1) if c else None
                     # (f) ToSV2PDAString の sb.Append の並びが要求の項目の順（1番目は Type）
+                    layout = model_layout(xcs)
                     cs = load_cs_units([xcs])[0]
                     names = []
                     for cu, cm in find_methods([cs], "ToSV2PDAString")[:1]:
@@ -273,7 +416,7 @@ def uploads_in(unit, m):
                     fields = [{"pos": i, "field": n, "source": "PdaProtocol.MessageType." + label if n == "Type" else vals.get(n, "(未設定)")}
                               for i, n in enumerate(names, 1)]
             out.append({"file": unit["file"], "line": u["line"], "flow": flow, "flow_label": label,
-                        "request_fields": fields, "expr": a, "field_notes": notes})
+                        "request_fields": fields, "expr": a, "field_notes": notes, "response_layout": layout})
     return out
 
 
@@ -420,6 +563,29 @@ def build_rows(screen, xaml_files, units):
             if (u["file"], call["line"]) not in attached:
                 unresolved.append({"file": u["file"], "line": call["line"],
                                    "reason": f"ソースで判断できなかった所: 画面の操作から追えない FTP 呼出(第1引数 {call['firstArg']})"})
+    # WHY: 応答側の画面対応は、流れごとの応答の欄(response_layout)を画面の全 Binding と VM の代入式に突き合わせて出す。
+    # 流れの dict は assemble() が request_fields と同じ流儀で拾うので、ここで response_fields を足す。response_layout は内部用で出力に出さない。
+    sources = [(None, [b for p in xaml_files for b in xaml_bindings(p)], vm_assignments(units))]
+    # WHY: 応答を受けた画面から遷移した先の画面に表示する場合もある。遷移先の XAML と VM も突き合わせる(1段だけ)。
+    # 遷移先の XAML が解析できないときはここで止めず読み飛ばす(その画面は自分の実行で入力不正として報告される)。
+    for xp in destination_pages(units, xaml_files):
+        try:
+            dest_binds = xaml_bindings(xp)
+        except ET.ParseError:
+            continue
+        dest_units = load_cs_units([s for s in page_sources(xp) if s.lower().endswith(".cs")])
+        sources.append((os.path.basename(xp), dest_binds, vm_assignments(dest_units)))
+    # WHY: 要求側の画面項目は、要求の各項目の式(source)が呼出元の画面の XAML の Binding のパスと文字列で完全一致するものだけを結ぶ(部分一致・推測はしない)。
+    # 式の先頭の this. を除いた形も候補にする。複数一致したときは文書順の最初の1件。無ければ None。
+    # request_fields のリストは assemble() がそのまま拾うので、項目の dict にキー binding を足す。
+    own_bindings = sources[0][1]
+    for r in rows:
+        for f in (r["flows"] or []):
+            f["response_fields"] = response_fields_of(f.pop("response_layout", None), sources)
+            for item in f["request_fields"]:
+                expr = item["source"]
+                hit = next((b for b in own_bindings if b["path"] in (expr, re.sub(r"^this\.", "", expr))), None)
+                item["binding"] = {k: hit[k] for k in ("path", "element", "name", "line")} if hit else None
     unresolved = list({(u["file"], u["line"], u["reason"]): u for u in unresolved}.values())
     return rows, unresolved
 
@@ -440,7 +606,8 @@ def assemble(screen_rows):
                 continue
             # WHY: 流れごとの項目対応は同じ電文コードの最初の呼出しの値を使う(setdefault で最初だけ入る)
             op = ops.setdefault(c["flow"], {"trigger_events": [], "call_sites": [],
-                                             "flow_label": c["flow_label"], "request_fields": c["request_fields"]})
+                                             "flow_label": c["flow_label"], "request_fields": c["request_fields"],
+                                             "response_fields": c.get("response_fields", [])})
             if r["code"] not in op["trigger_events"]:
                 op["trigger_events"].append(r["code"])
             site = {"file": c["file"], "line": c["line"]}
@@ -451,7 +618,8 @@ def assemble(screen_rows):
                                       for f in dict.fromkeys(c["flow"] for c in r["flows"] if c["flow"] is not None)]})
     db_operations = [{"api_endpoint": {"action": k, "trigger_events": v["trigger_events"],
                                        "call_sites": v["call_sites"], "flow_label": v["flow_label"],
-                                       "request_fields": v["request_fields"]}} for k, v in ops.items()]
+                                       "request_fields": v["request_fields"],
+                                       "response_fields": v["response_fields"]}} for k, v in ops.items()]
     return {"events": events, "db_operations": db_operations, "event_processes": processes}
 
 
