@@ -103,8 +103,8 @@ def xaml_items(path):
                 continue
             name = el.attrib.get(X_NAME)
             if name is None and local_name(el.tag) == "Button":
-                text = el.attrib.get("Text", "")
-                name = None if text.startswith("{") else (text or None)
+                label = el.attrib.get("Text", "")
+                name = None if label.startswith("{") else (label or None)
             node = el if name is None and local_name(el.tag) == "TapGestureRecognizer" else None
             while node is not None and name is None:
                 name = node.attrib.get(X_NAME)

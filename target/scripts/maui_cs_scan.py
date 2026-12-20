@@ -64,8 +64,8 @@ def scan_file(path, rel):
             current_class = m.group(2)
             result["classes"].append({"name": m.group(2), "kind": m.group(1), "line": no})
 
-        # 文末が ; の行は呼出や代入なので、宣言の判定から外す
-        if not line.endswith(";"):
+        # 文末が ; の行は呼出や代入なので、宣言の判定から外す。ただし式形式の1行宣言(=>)は宣言として拾う
+        if not line.endswith(";") or "=>" in line:
             m = METHOD_RE.match(line)
             if m and m.group(1) not in NOT_METHOD:
                 result["methods"].append({"name": m.group(1), "class": current_class, "line": no})
