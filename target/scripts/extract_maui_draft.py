@@ -27,7 +27,7 @@ import sys
 import xml.etree.ElementTree as ET
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from maui_cs_scan import scan_file as cs_scan  # noqa: E402
+from maui_cs_scan import first_arg, scan_file as cs_scan  # noqa: E402
 from maui_xaml_scan import X_NAME, is_event_attr, local_name  # noqa: E402
 
 # 画面と ViewModel の対応を表す XAML の属性（x:DataType）
@@ -132,6 +132,89 @@ def body_end(unit, m):
     return min(later) - 1 if later else len(unit["lines"])
 
 
+# ToSV2PDAString の読み取りに使う正規表現。for は int VAR = 0; VAR < N; VAR++ の形だけを展開する
+FOR_RE = re.compile(r"\bfor\s*\(")
+FOR_HEAD_RE = re.compile(r"int\s+(\w+)\s*=\s*0\s*;\s*\1\s*<\s*(\w+)\s*;\s*\1\s*\+\+")
+APPEND_RE = re.compile(r"\bsb\s*\.\s*Append\s*\(")
+CHAIN_RE = re.compile(r"\s*\.\s*Append\s*\(")
+SEPARATOR_RE = re.compile(r"PdaProtocol\.\w*SeparatorChar")
+TERNARY_RE = re.compile(r"\s\?\s+(.+?)\s+:\s")
+NAME_RE = re.compile(r"\w+(?:\[\d+\])?")
+
+
+def match_bracket(s, i):
+    """s[i] の ( または { に対応する閉じ括弧の位置を返す。無ければ -1。呼出元: request_items()。"""
+    close, depth = {"(": ")", "{": "}"}[s[i]], 0
+    for k in range(i, len(s)):
+        if s[k] == s[i]:
+            depth += 1
+        elif s[k] == close:
+            depth -= 1
+            if depth == 0:
+                return k
+    return -1
+
+
+def request_items(body):
+    """ToSV2PDAString の本体 body から、要求の項目名の並びと、読めなかった所の注記を返す。
+
+    WHY: 先頭の1語だけでは、区切り(PdaProtocol.RequestSeparatorChar)・for の本体の添字・連鎖の .Append を取り違える。
+    sb.Append(...) とそれに連なる .Append(...) の引数を括弧の対応を数えて全文で取り、
+    区切りは項目にせず、for (int VAR = 0; VAR < 数字; VAR++) は本体を回数ぶん並べる(VAR は 0..N-1 に置換)。
+    項目の名前は引数の式で、三項式なら ? と : の間の真の側。回数が数字でない for は展開せず注記に出す。
+    呼出元: uploads_in()。呼出先: match_bracket()・maui_cs_scan.first_arg。
+    """
+    names, notes, pos = [], [], 0
+    while True:
+        hits = [h for h in (FOR_RE.search(body, pos), APPEND_RE.search(body, pos)) if h]
+        if not hits:
+            return names, notes
+        hit = min(hits, key=lambda h: h.start())
+        open_i = hit.end() - 1
+        close_i = match_bracket(body, open_i)
+        if close_i < 0:
+            return names, notes
+        if hit.re is APPEND_RE:
+            while True:
+                expr = first_arg(body[open_i + 1:close_i])
+                if not SEPARATOR_RE.fullmatch(expr):
+                    t = TERNARY_RE.search(expr)
+                    # WHY: 項目名は式の先頭の名前(添字つき)。SkDate.ToString(...) は SkDate で、VM の初期化子の名前と引き合う
+                    e = t.group(1) if t else expr
+                    n = NAME_RE.match(e)
+                    names.append(n.group(0) if n else e)
+                nxt = CHAIN_RE.match(body, close_i + 1)
+                if not nxt:
+                    break
+                open_i = nxt.end() - 1
+                close_i = match_bracket(body, open_i)
+                if close_i < 0:
+                    return names, notes
+            pos = close_i + 1
+            continue
+        # for: 本体は { } の中か、; までの1文
+        j = close_i + 1
+        while j < len(body) and body[j].isspace():
+            j += 1
+        if j < len(body) and body[j] == "{":
+            e = match_bracket(body, j)
+            e = len(body) - 1 if e < 0 else e
+            seg = body[j + 1:e]
+        else:
+            e = body.find(";", j)
+            e = len(body) - 1 if e < 0 else e
+            seg = body[j:e + 1]
+        pos = e + 1
+        head = FOR_HEAD_RE.fullmatch(body[open_i + 1:close_i].strip())
+        if head and head.group(2).isdigit():
+            for k in range(int(head.group(2))):
+                n, nt = request_items(re.sub(r"\b" + re.escape(head.group(1)) + r"\b", str(k), seg))
+                names += n
+                notes += nt
+        else:
+            notes.append("for 反復（件数不明）")
+
+
 def uploads_in(unit, m):
     """メソッド m の本体にある UploadThenDownloadAsync 呼出を、流れ名(flow)と出典つきで返す。"""
     end = body_end(unit, m)
@@ -143,7 +226,7 @@ def uploads_in(unit, m):
         if m["line"] <= u["line"] <= end:
             a = u["firstArg"]
             lit = re.fullmatch(r'"([^"\\]*)"', a)
-            flow, label, fields = (lit.group(1) if lit else None), None, []
+            flow, label, fields, notes = (lit.group(1) if lit else None), None, [], []
             # (a) a が v.ToSV2PDAString()、(b) a が1語の変数 r で var r = v.ToSV2PDAString(); なら v を取る
             hit = re.fullmatch(r"(\w+)\.ToSV2PDAString\(\)", a)
             if not hit and re.fullmatch(r"\w+", a):
@@ -167,7 +250,7 @@ def uploads_in(unit, m):
                     cs = load_cs_units([xcs])[0]
                     names = []
                     for cu, cm in find_methods([cs], "ToSV2PDAString")[:1]:
-                        names = re.findall(r"sb\.Append\(\s*(\w+)", "\n".join(cu["lines"][cm["line"] - 1:body_end(cu, cm)]))
+                        names, notes = request_items("\n".join(cu["lines"][cm["line"] - 1:body_end(cu, cm)]))
                     # (g) VM の本体から 名前 → 式 を取る（new X の初期化子の行と v.名前 = 式; の行）
                     # WHY: 初期化子の { は new の行と同じとは限らない(次の行に来る)ので、new X を見たら { の行まで待つ
                     vals, init, pending = {}, False, False
@@ -190,7 +273,7 @@ def uploads_in(unit, m):
                     fields = [{"pos": i, "field": n, "source": "PdaProtocol.MessageType." + label if n == "Type" else vals.get(n, "(未設定)")}
                               for i, n in enumerate(names, 1)]
             out.append({"file": unit["file"], "line": u["line"], "flow": flow, "flow_label": label,
-                        "request_fields": fields, "expr": a})
+                        "request_fields": fields, "expr": a, "field_notes": notes})
     return out
 
 
@@ -274,6 +357,11 @@ def build_rows(screen, xaml_files, units):
              "file": "", "line": 0, "handler": INIT_HANDLER if init_found else None,
              "flows": flows_of(units, INIT_HANDLER) or []}]
     unresolved = []
+    # WHY: 初期表示の流れの注記も unresolved に出し、黙って落とさない(XAML・F キーの行も同じ形で出す)
+    for f in rows[0]["flows"]:
+        for note in f["field_notes"]:
+            unresolved.append({"file": f["file"], "line": f["line"],
+                               "reason": f"ソースで判断できなかった所: {note}"})
     for path in xaml_files:
         base = os.path.basename(path)
         for it in xaml_items(path):
@@ -298,6 +386,9 @@ def build_rows(screen, xaml_files, units):
                 if f["flow"] is None:
                     unresolved.append({"file": f["file"], "line": f["line"],
                                        "reason": f"ソースで判断できなかった所: 流れ名が式({f['expr']})"})
+                for note in f["field_notes"]:
+                    unresolved.append({"file": f["file"], "line": f["line"],
+                                       "reason": f"ソースで判断できなかった所: {note}"})
             rows.append({"code": f"EV{len(rows):02d}",
                          "trigger": f"{screen}の[項目番号]{it['name']}を{action}する。",
                          "action": action, "ui_label": it["display"], "file": base,
@@ -316,6 +407,9 @@ def build_rows(screen, xaml_files, units):
                 if f["flow"] is None:
                     unresolved.append({"file": f["file"], "line": f["line"],
                                        "reason": f"ソースで判断できなかった所: 流れ名が式({f['expr']})"})
+                for note in f["field_notes"]:
+                    unresolved.append({"file": f["file"], "line": f["line"],
+                                       "reason": f"ソースで判断できなかった所: {note}"})
             rows.append({"code": f"EV{len(rows):02d}", "trigger": f"{screen}の[キー]{key}を押下する。",
                          "action": "F キー押下", "ui_label": key, "file": u["file"],
                          "line": line, "handler": handler, "flows": flows})
