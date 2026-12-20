@@ -86,7 +86,7 @@ def load_cs_units(paths):
     units = []
     for p in paths:
         info = cs_scan(p, os.path.basename(p))
-        units.append({"file": os.path.basename(p), "lines": read_lines(p),
+        units.append({"file": os.path.basename(p), "path": p, "lines": read_lines(p),
                       "methods": info["methods"], "uploads": info["uploadThenDownload"]})
     return units
 
@@ -135,13 +135,62 @@ def body_end(unit, m):
 def uploads_in(unit, m):
     """メソッド m の本体にある UploadThenDownloadAsync 呼出を、流れ名(flow)と出典つきで返す。"""
     end = body_end(unit, m)
-    # WHY: firstArg は引数の生の文字列。文字列リテラルの時だけ流れ名にする。式は流れ名にせず、式を残して unresolved に出す。
+    # WHY: 第1引数 a は電文コードの定数ではなく、要求の型の変数から決まる。型 → Models の定義 → Services の定数の順にたどって電文コードを得る。
+    # 文字列リテラルの時は従来どおり流れ名にする。解決できないものは流れ名を None にし、呼出元が unresolved に出す。
     out = []
+    text = "\n".join(unit["lines"][m["line"] - 1:end])
     for u in unit["uploads"]:
         if m["line"] <= u["line"] <= end:
-            lit = re.fullmatch(r'"([^"\\]*)"', u["firstArg"])
-            out.append({"file": unit["file"], "line": u["line"],
-                        "flow": lit.group(1) if lit else None, "expr": u["firstArg"]})
+            a = u["firstArg"]
+            lit = re.fullmatch(r'"([^"\\]*)"', a)
+            flow, label, fields = (lit.group(1) if lit else None), None, []
+            # (a) a が v.ToSV2PDAString()、(b) a が1語の変数 r で var r = v.ToSV2PDAString(); なら v を取る
+            hit = re.fullmatch(r"(\w+)\.ToSV2PDAString\(\)", a)
+            if not hit and re.fullmatch(r"\w+", a):
+                hit = re.search(r"var\s+" + re.escape(a) + r"\s*=\s*(\w+)\.ToSV2PDAString\(\)\s*;", text)
+            # (c) 同じメソッド本体の var v = new PDAFnnModel からクラス名 X を取る
+            x = re.search(r"var\s+" + re.escape(hit.group(1)) + r"\s*=\s*new\s+(PDAF\d+Model)\b", text) if hit else None
+            if x:
+                # (d) 呼出元ファイルから上へたどり、直下に Models を持つ最初のフォルダを P とする
+                d = os.path.dirname(unit["path"])
+                while not os.path.isdir(os.path.join(d, "Models")) and os.path.dirname(d) != d:
+                    d = os.path.dirname(d)
+                xcs = os.path.join(d, "Models", x.group(1) + ".cs")
+                pa = os.path.join(d, "Services", "PdaProtocol.cs")
+                t = re.search(r"Type\s*=\s*PdaProtocol\.MessageType\.(\w+)\s*;", "\n".join(read_lines(xcs))) if os.path.isfile(xcs) else None
+                # (e) Type の定数名 N から、PdaProtocol.cs の電文コード C を得る
+                if t and os.path.isfile(pa):
+                    label = t.group(1)
+                    c = re.search(r'const\s+string\s+' + label + r'\s*=\s*"(\d\d)"\s*;', "\n".join(read_lines(pa)))
+                    flow = c.group(1) if c else None
+                    # (f) ToSV2PDAString の sb.Append の並びが要求の項目の順（1番目は Type）
+                    cs = load_cs_units([xcs])[0]
+                    names = []
+                    for cu, cm in find_methods([cs], "ToSV2PDAString")[:1]:
+                        names = re.findall(r"sb\.Append\(\s*(\w+)", "\n".join(cu["lines"][cm["line"] - 1:body_end(cu, cm)]))
+                    # (g) VM の本体から 名前 → 式 を取る（new X の初期化子の行と v.名前 = 式; の行）
+                    # WHY: 初期化子の { は new の行と同じとは限らない(次の行に来る)ので、new X を見たら { の行まで待つ
+                    vals, init, pending = {}, False, False
+                    for line in unit["lines"][m["line"] - 1:end]:
+                        if not init and not pending and re.search(r"new\s+" + x.group(1) + r"\b", line):
+                            pending = True
+                        if pending and "{" in line:
+                            init, pending, seg = True, False, line.split("{", 1)[1]
+                        elif init:
+                            seg = line
+                        else:
+                            mm = re.match(r"\s*" + re.escape(hit.group(1)) + r"\.(\w+)\s*=\s*(.+?)\s*[,;]?\s*$", line)
+                            if mm:
+                                vals[mm.group(1)] = mm.group(2)
+                            continue
+                        init = "}" not in seg
+                        mm = re.match(r"\s*(\w+)\s*=\s*(.+?)\s*[,;]?\s*$", seg.split("}")[0])
+                        if mm:
+                            vals[mm.group(1)] = mm.group(2)
+                    fields = [{"pos": i, "field": n, "source": "PdaProtocol.MessageType." + label if n == "Type" else vals.get(n, "(未設定)")}
+                              for i, n in enumerate(names, 1)]
+            out.append({"file": unit["file"], "line": u["line"], "flow": flow, "flow_label": label,
+                        "request_fields": fields, "expr": a})
     return out
 
 
@@ -287,7 +336,9 @@ def assemble(screen_rows):
         for c in r["flows"]:
             if c["flow"] is None:
                 continue
-            op = ops.setdefault(c["flow"], {"trigger_events": [], "call_sites": []})
+            # WHY: 流れごとの項目対応は同じ電文コードの最初の呼出しの値を使う(setdefault で最初だけ入る)
+            op = ops.setdefault(c["flow"], {"trigger_events": [], "call_sites": [],
+                                             "flow_label": c["flow_label"], "request_fields": c["request_fields"]})
             if r["code"] not in op["trigger_events"]:
                 op["trigger_events"].append(r["code"])
             site = {"file": c["file"], "line": c["line"]}
@@ -297,7 +348,8 @@ def assemble(screen_rows):
                           "details": [f"・{f} の要求ファイルをリクエストする"
                                       for f in dict.fromkeys(c["flow"] for c in r["flows"] if c["flow"] is not None)]})
     db_operations = [{"api_endpoint": {"action": k, "trigger_events": v["trigger_events"],
-                                       "call_sites": v["call_sites"]}} for k, v in ops.items()]
+                                       "call_sites": v["call_sites"], "flow_label": v["flow_label"],
+                                       "request_fields": v["request_fields"]}} for k, v in ops.items()]
     return {"events": events, "db_operations": db_operations, "event_processes": processes}
 
 
