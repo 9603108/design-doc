@@ -416,7 +416,33 @@ def destination_pages(units, xaml_files):
     return out
 
 
-def response_fields_of(layout, sources):
+def dialog_calls(units):
+    """各 unit のメソッド本体で _dialog.Show*Async( を呼ぶ行を、引数の語と同じメソッド内の代入つきで返す。
+
+    目的: ダイアログの文言に出る欄を、応答の欄(response_fields_of)に結ぶための材料を集める。
+    WHY: ダイアログは XAML の Binding を通らず VM の引数に直接出るので、Binding の突き合わせでは見つからない。
+    代入は var を含めて同じメソッド内から集める(field_origins の入力と同じ形)。
+    呼出元: build_rows()。呼出先: body_end()。戻り値: [{file, line, expr, names, assigns}]。
+    """
+    out = []
+    for unit in units:
+        for m in unit["methods"]:
+            lines = unit["lines"][m["line"] - 1:body_end(unit, m)]
+            assigns = {}
+            for l in lines:
+                code = re.sub(r"\s+//.*$", "", l)
+                mm = re.match(r"^\s*(?:var\s+)?(?:[\w.\[\]]+\.)?(\w+)\s*=\s*(?!=)(.+?)\s*;\s*$", code)
+                if mm:
+                    assigns.setdefault(mm.group(1), []).append(mm.group(2))
+            for i, l in enumerate(lines):
+                call = re.search(r"_dialog\.Show\w*Async\(([^;]*)\)", l)
+                if call:
+                    out.append({"file": unit["file"], "line": m["line"] + i, "expr": l.strip(),
+                                "names": re.findall(r"[A-Za-z_]\w*", call.group(1)), "assigns": assigns})
+    return out
+
+
+def response_fields_of(layout, sources, dialogs=()):
     """応答の電文の欄(f[N])→ Model のプロパティ→ VM の代入式→ XAML の Binding を、位置(N)ごとに1件で返す。
 
     目的: 応答側の画面対応を決定的に出す。pos は model_layout の props にある f[N] の N(整数の昇順リスト)で、
@@ -446,6 +472,16 @@ def response_fields_of(layout, sources):
             if p not in e["fields"]:
                 e["fields"].append(p)
             e["display"].extend(h for h in by_prop[p] if h not in e["display"])
+    # WHY: ダイアログの文言は Binding を通らず VM の引数に出るので、引数の語を応答の欄に結んで display に足す。
+    # 結べるのは、語が同じメソッド内の代入を経て応答の項目に至るときだけ(field_origins と同じ推移)。
+    for d in dialogs:
+        origin = field_origins(layout, d["assigns"])
+        for w in d["names"]:
+            for p in origin.get(w, []) or ([w] if w in layout["props"] else []):
+                for n in layout["props"][p]:
+                    hit = {"element": "dialog", "name": w, "line": d["line"], "vm_expr": d["expr"]}
+                    if hit not in by_pos[n]["display"]:
+                        by_pos[n]["display"].append(hit)
     return [{"pos": n, "fields": e["fields"], "display": e["display"]} for n, e in sorted(by_pos.items())]
 
 
@@ -693,9 +729,11 @@ def build_rows(screen, xaml_files, units):
     # 式の先頭の this. を除いた形も候補にする。複数一致したときは文書順の最初の1件。無ければ None。
     # request_fields のリストは assemble() がそのまま拾うので、項目の dict にキー binding を足す。
     own_bindings = sources[0][1]
+    # WHY: ダイアログの引数の対応は全 unit の VM から集める(画面ごとの Binding には現れないため)。
+    dialogs = dialog_calls(units)
     for r in rows:
         for f in (r["flows"] or []):
-            f["response_fields"] = response_fields_of(f.pop("response_layout", None), sources)
+            f["response_fields"] = response_fields_of(f.pop("response_layout", None), sources, dialogs)
             for item in f["request_fields"]:
                 # source が (未設定) のときは項目名(JanCodes[0] など)で照合する。空白を除いて完全一致(部分一致はしない)
                 expr = item["field"] if item["source"] == "(未設定)" else item["source"]
