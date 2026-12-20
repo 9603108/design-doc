@@ -42,6 +42,25 @@ SKIP_DIRS = {"bin", "obj", ".git"}
 PDA_CLASS = "PdaProtocol"
 
 
+def first_arg(rest):
+    """呼出の括弧の後ろの文字列 rest から、第1引数の生の文字列を返す。深さ0のカンマか閉じ括弧で切る。
+
+    WHY: 引数の中の括弧(例: request.ToSV2PDAString())を数えないと、途中で切れて流れ名の判定がずれる。
+    呼出元: scan_file()。呼出先: なし。
+    """
+    depth = 0
+    for k, ch in enumerate(rest):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            if depth == 0:
+                return rest[:k].strip()
+            depth -= 1
+        elif ch == "," and depth == 0:
+            return rest[:k].strip()
+    return rest.strip()
+
+
 def scan_file(path, rel):
     """1つの .cs を読み、クラス・メソッド・呼出・定数・ダイアログの一覧を返す。
 
@@ -78,10 +97,9 @@ def scan_file(path, rel):
         if not UPLOAD_DEF_RE.search(line):
             m = UPLOAD_RE.search(line)
             if m:
-                # 第1引数は、呼出の括弧の後ろからカンマか閉じ括弧までの文字列
-                rest = line[m.end():]
-                first = rest.split(",")[0].split(")")[0].strip()
-                result["uploadThenDownload"].append({"line": no, "firstArg": first})
+                # 第1引数は、呼出の括弧の後ろから、深さ0のカンマか閉じ括弧までの文字列
+                # WHY: 単純に ")" で切ると request.ToSV2PDAString() が途中で切れる(括弧の入れ子を数える)
+                result["uploadThenDownload"].append({"line": no, "firstArg": first_arg(line[m.end():])})
 
         if ALERT_RE.search(line):
             result["displayAlerts"].append({"line": no, "text": line[:200]})

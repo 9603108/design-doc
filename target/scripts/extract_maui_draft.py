@@ -183,23 +183,25 @@ def key_handlers(unit):
     """コードビハインドの PdaKey.Fn の case から、押したときに呼ばれるコマンド名（または await するメソッド名）を拾う。
 
     WHY: F キー押下は XAML のイベントに出ない。_MAUI.md §1 の動作の語（F キー押下）に当てるため、コードビハインドを読む。
-    キーの直後の同じ行か、続く3行の中で最初に見つかった呼出を、そのキーの操作先とする。次の case や break に当たれば止める。
+    キーの直後の行から、次の case・default・switch の閉じ括弧・次のメンバーに当たるまでの間で最初に見つかった呼出を、そのキーの操作先とする。
+    本体の中の if や break では止めない(出荷準備の F3 は if の後に呼ぶ)。
     呼出元: build_rows()。呼出先: なし。
     戻り: [(キー名, 呼出し名, 行番号)]。
     """
     key_re = re.compile(r"PdaKey\.(F\d+)\b")
     cmd_re = re.compile(r"\b(\w+Command)\.Execute\(")
     await_re = re.compile(r"\bawait\s+(\w+)\(")
+    stop_re = re.compile(r"\s*(case\s|default\s*:)|\s{0,8}\}|\s{0,8}(private|public|protected|internal)\s")
     out, lines = [], unit["lines"]
     for i, l in enumerate(lines):
         for m in key_re.finditer(l):
-            window = [l[m.end():]] + lines[i + 1:i + 4]
+            window = [l[m.end():]] + lines[i + 1:i + 12]
             for j, text in enumerate(window):
+                if j > 0 and stop_re.match(text):
+                    break
                 c = cmd_re.search(text) or await_re.search(text)
                 if c:
                     out.append((m.group(1), c.group(1), i + 1 + j))
-                    break
-                if "break;" in text or "case " in text:
                     break
     return out
 
