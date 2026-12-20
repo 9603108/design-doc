@@ -11,7 +11,7 @@
 
 対応規則(_MAUI.md の §1 と §2 に従う。この下書きは events の部分だけを書く)
 1. 操作の単位: XAML の x:Name 付き要素のイベント属性1つを、events の1行にする。初期表示(EV00)は除く。
-2. 動作の語: Clicked・Tapped は『タップ』(ACTION_BY_ATTR)。ほかのイベント属性は events に入れず unresolved に出す。スキャン・F キー押下は XAML のイベントからは出ないので、このスクリプトは作らない。
+2. 動作の語: Clicked・Tapped は『タップ』、ReturnCommand（Enter）は『Enter 押下』(ACTION_BY_ATTR)。ほかのイベント属性は events に入れず unresolved に出す。スキャン・F キー押下は XAML のイベントからは出ないので、このスクリプトは作らない。
    Command の束ね: Button・TapGestureRecognizer の Command はタップ。ほかの Command(ReturnCommand など)は動作の語が決まらないので unresolved に出す。
 3. 項目名と表示名: trigger の項目名は x:Name の値。ui_label は同じ要素の Text・Content・Title の値(無ければ空)。
 4. 動作場所: ハンドラ本体(1段先まで)にある UploadThenDownloadAsync の呼出しが有れば『サーバー(ファイル連携)』、無ければ『端末アプリ』。端末ファイル・定義のみは、このスクリプトでは判定しない。
@@ -34,7 +34,7 @@ from maui_xaml_scan import X_NAME, is_event_attr, local_name  # noqa: E402
 X_DATA_TYPE = "{http://schemas.microsoft.com/winfx/2009/xaml}DataType"
 
 # XAML のイベント属性から動作の語を選ぶ表。_MAUI.md §1 の3語のうち、XAML から出るのはタップだけ。ここに無い属性は unresolved に出す
-ACTION_BY_ATTR = {"Clicked": "タップ", "Tapped": "タップ"}
+ACTION_BY_ATTR = {"Clicked": "タップ", "Tapped": "タップ", "ReturnCommand": "Enter 押下"}
 # 初期表示(EV00)はこのハンドラ名に結ぶ
 INIT_HANDLER = "OnAppearing"
 COMMAND_ATTRS = {"Command", "ReturnCommand", "ActivateCommand"}
