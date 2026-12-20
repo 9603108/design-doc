@@ -197,26 +197,9 @@ design-doc = 詳細設計書、basic-design = 概要設計書（対になる別�
 
 ### 委譲の分担（メインは指揮だけ。LLM が書く欄はサブエージェントへ）
 
-スキルを実行するメインは、スクリプトを general-purpose に流させ、単位ごとにサブエージェント（general-purpose）を起動し、検査の結果で差し戻すだけを行う。メインは Bash を使わない。中間データの欄は書かない。LLM が書く欄は、下の分担表で単位(サブエージェント1体)に割り当てる。分担表の正本は `prompts/units.json`（欄の担当 `owns` と、行を作る単位 `creators`）で、`verify_partials.py --units` と `merge_partials.py --compose-units` がこれを読む。
+スキルを実行するメインは、スクリプトを general-purpose に流させ、単位ごとにサブエージェント（general-purpose）を起動し、検査の結果で差し戻すだけを行う。メインは Bash を使わない。中間データの欄は書かない。LLM が書く欄は、`prompts/units.json`（欄の担当 `owns` と、行を作る単位 `creators`）で単位(サブエージェント1体)に割り当てる。`verify_partials.py --units` と `merge_partials.py --compose-units` がこれを読む。
 
 **担当の決め方:** 下書きがあり、ソースの写しで済み、検査で正誤を機械判定できる欄は haiku。業務の解釈・要約・複数ファイルをまたぐ対応付け・網羅の判断が要る欄は sonnet。共通の決まりで機械にできるものは script（未実装は「将来 script」として当面 sonnet）。根拠は POS会計レポートを Haiku で4回作った結果（Haiku は清書・転記・書式の手直しで足り、概要・共通ロジック・加工とデータ起源・画面項目マッピング・異常系・網羅で落ちた）。
-
-**分担表（欄 → 担当）:**
-
-| 欄 | 担当 | 単位 |
-|:---|:---|:---|
-| events の event_code・API との対応、db_operations の trigger_events、details の呼出の行、response_items の key の下書き、dataset の物理名、error_patterns の下書き | script（extract_react_draft / extract_backend_draft / apply_react_draft） | - |
-| events の location・action・source_kind、event_processes の骨格、trigger_groups 以降 | script（既存の Phase 2〜5.9） | - |
-| events の trigger・content・classification の清書 | haiku | H1 |
-| logical_names、db_operations の api_endpoint・operation_type・dataset・joins・where・group_by・order_by・insert/update_values・transaction | haiku | H2 |
-| api_spec の no・method・path・request_params・response_pattern・response_schema、response_items の key・no・display_name・data_type | haiku | H3 |
-| validations_frontend（ソースの写し）、calculations（式の転記）、messages_backend | haiku | H4 |
-| 検査の書式 ERROR の手直し（括り表記・物理名の混入・code の形式・location・30字超） | haiku | R1 |
-| screen_config の areas・初期処理・概要の上書き・trigger_dispatch（画面の概要と業務の中心概念） | sonnet | S0 |
-| screen_layout.items（網羅）・diagram_ascii、common_logic、events_peripheral・common_logic_peripheral | sonnet（items は将来 script で下書き） | S1 |
-| api_spec の name・description・related_db/cache_operations、response_items の source・transform_backend・expression・description、response_to_screen_mapping、error_patterns（業務の言葉の条件）、db_operations の dataset_name、parameters_backend | sonnet | S2 |
-| 500 系・認証切れの error_patterns、api_spec の auth（認証の説明） | 将来 script（当面 sonnet） | S2 |
-| event_processes の details（異常系の判断） | sonnet | S3 |
 
 **単位と順序:**
 
