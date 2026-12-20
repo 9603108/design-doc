@@ -239,30 +239,56 @@ def request_items(body):
             notes.append("for 反復（件数不明）")
 
 
+def _collect_field_assigns(unit, m, depth, seen, exprs, direct):
+    """メソッド m の本体から、「名前 = 式」の代入(式に f[N]、または f[N] を持つ一時変数を含むもの)を集める。
+
+    目的: model_layout の欄の対応を、解析メソッドの本体と、そこから f を渡して呼ばれる同じファイル内のメソッドから集める。
+    WHY: 欄の代入が MapDisplayFields21(f) のように別メソッドへ切り出されていることがあるため。深さは2段までに限る。欄を一時変数に受けてから使う(var x = ...f[16]; m.P = x - y)こともあるため、右辺が f[N] を持つ一時変数を含む代入も拾う。
+    呼出元: model_layout()、および自身(再帰)。呼出先: body_end()。seen は訪問済みのメソッド名(循環防止)。
+    """
+    seen.add(m["name"])
+    lines = unit["lines"][m["line"] - 1:body_end(unit, m)]
+    for l in lines:
+        mm = re.search(r"(?<![\w!<>=])(\w+)\s*=(?![=>])\s*(.*)", l)
+        # 右辺が f[N] を直接持つ代入と、f[N] を持つ一時変数を右辺に使う代入(m.P = x - y)の両方を拾う
+        if mm and (re.search(r"f\[\d+\]", mm.group(2)) or any(w in direct and w[:1].islower() for w in re.findall(r"\w+", mm.group(2)))):
+            exprs.setdefault(mm.group(1), mm.group(2))
+            direct.setdefault(mm.group(1), set()).update(int(n) for n in re.findall(r"f\[(\d+)\]", mm.group(2)))
+    if depth >= 2:
+        return
+    for l in lines:
+        for call in re.finditer(r"(\w+)\s*\(\s*f\s*[,)]", l):
+            callee = call.group(1)
+            for x in unit["methods"]:
+                if re.match(re.escape(callee) + r"\b", x["name"]) and x["name"] not in seen:
+                    _collect_field_assigns(unit, x, depth + 1, seen, exprs, direct)
+
+
 def model_layout(xcs_path):
-    """ParseServerResponse の本体から、項目ごとの電文の欄の添字(f[N] の N)を集める。
+    """ParseServerResponse で始まる全メソッド(WithLots・Raw を含む)の本体から、項目ごとの電文の欄の添字(f[N] の N)を集める。
 
     目的: 応答の電文を読む式から、各項目が何番目の欄かを機械的に得る。
     WHY: 欄の番号は式中の f[N] に出る。項目が中間変数を経由するときは、その変数の添字も1段だけ取り込む。
-    呼出先: load_cs_units・body_end。呼出元は本変更では未接続。
+    呼出先: load_cs_units・_collect_field_assigns。呼出元: uploads_in()。
     戻り値: {'method', 'props', 'exprs'}。対象のメソッドが無ければ None。
     """
     unit = load_cs_units([xcs_path])[0]
-    m = next((x for x in unit["methods"] if x["name"].startswith("ParseServerResponse")), None)
-    if m is None:
+    ms = [x for x in unit["methods"] if x["name"].startswith("ParseServerResponse")]
+    if not ms:
         return None
-    lines = unit["lines"][m["line"] - 1:body_end(unit, m)]
+    m = ms[0]
     exprs, direct = {}, {}
-    for l in lines:
-        mm = re.search(r"(\w+)\s*=\s*(.*)", l)
-        if mm and re.search(r"f\[\d+\]", mm.group(2)):
-            exprs.setdefault(mm.group(1), mm.group(2))
-            direct.setdefault(mm.group(1), set()).update(int(n) for n in re.findall(r"f\[(\d+)\]", mm.group(2)))
+    # WHY: 同じ電文を読むメソッドが複数ある(PDAF02Model.cs の ParseServerResponse・ParseServerResponseWithLots・ParseServerResponseRaw)。1つだけ見ると欄が欠けるので、全部から集める。
+    for x in ms:
+        _collect_field_assigns(unit, x, 0, set(), exprs, direct)
     props = {}
     for name, expr in exprs.items():
+        if not name[:1].isupper():
+            continue  # 一時変数(先頭が小文字)は項目にしない。その添字は下の1段の取り込みで項目に含める
         idx = set(direct[name])
         for w in re.findall(r"\w+", expr):
-            if w != name and w in direct:
+            # WHY: 一時変数(先頭が小文字)だけ取り込む。m.Iriasu0 のような別の項目の参照を取り込むと、その項目の位置が混ざるため
+            if w != name and w in direct and w[:1].islower():
                 idx |= direct[w]
         if idx:
             props[name] = sorted(idx)
@@ -307,6 +333,7 @@ def bind_fields(path, layout, assigns):
 
 def destination_pages(units, xaml_files):
     """画面のコード(units)が GoToAsync(AppRoutes.X) で遷移する先の Page の XAML のパスを返す(自画面は除く)。
+    GoToAsync の引数が変数のときは、その呼出しを含むメソッドを AppRoutes.X で呼ぶ箇所の X を遷移先にする。
 
     目的: 応答の値が遷移先の画面に表示される場合も、Binding を辿れるようにする。
     WHY: 経路名 X と Page の対応は AppShell.xaml.cs の Routing.RegisterRoute(AppRoutes.X, typeof(YPage)) にあるので、
@@ -323,7 +350,16 @@ def destination_pages(units, xaml_files):
     pages = dict(re.findall(r"RegisterRoute\(\s*AppRoutes\.(\w+)\s*,\s*typeof\((\w+)\)\s*\)", "\n".join(read_lines(shell))))
     out = []
     for u in units:
-        for route in re.findall(r"GoToAsync\(\s*AppRoutes\.(\w+)", "\n".join(u["lines"])):
+        text = "\n".join(u["lines"])
+        routes = re.findall(r"GoToAsync\(\s*AppRoutes\.(\w+)", text)
+        # 引数が変数(GoToAsync(route))のときは、その GoToAsync を含むメソッド M を M(AppRoutes.X) で呼ぶ箇所の X を遷移先にする
+        for mm in re.finditer(r"GoToAsync\(\s*[A-Za-z_]\w*\s*\)", text):
+            line_no = text.count("\n", 0, mm.start()) + 1
+            encl = [x for x in u["methods"] if x["line"] <= line_no <= body_end(u, x)]
+            if encl:
+                name = max(encl, key=lambda x: x["line"])["name"]
+                routes += re.findall(r"\b" + re.escape(name) + r"\(\s*AppRoutes\.(\w+)", text)
+        for route in routes:
             path = os.path.join(root, "Views", pages.get(route, "") + ".xaml")
             if route in pages and os.path.isfile(path) and path not in own and path not in out:
                 out.append(path)
@@ -331,11 +367,11 @@ def destination_pages(units, xaml_files):
 
 
 def response_fields_of(layout, sources):
-    """応答の電文の欄(f[N])→ Model のプロパティ→ VM の代入式→ XAML の Binding を、プロパティごとに1行で返す。
+    """応答の電文の欄(f[N])→ Model のプロパティ→ VM の代入式→ XAML の Binding を、位置(N)ごとに1件で返す。
 
     目的: 応答側の画面対応を決定的に出す。pos は model_layout の props にある f[N] の N(整数の昇順リスト)で、
-    bind_fields の対象と同じ添字。Binding が無いプロパティも bindings を空にして残し、画面に出ない欄を見落とさせない。
-    WHY: 同じプロパティを複数の Binding が指すことがあるので、bindings は配列にする。
+    bind_fields の対象と同じ添字。Binding が無い位置も display を空にして残し、画面に出ない欄を見落とさせない。
+    WHY: 同じ位置を複数の Binding が指すことがあるので、display は配列にする。
     sources は [(screen, bindings, assigns)]。screen が None の組は呼出元の画面で、キー screen を付けない。
     遷移先の画面の組は screen に遷移先の XAML のファイル名を入れ、各 Binding に screen を載せる。
     呼出元: build_rows()。呼出先: bind_fields()。layout が None なら []。
@@ -352,8 +388,14 @@ def response_fields_of(layout, sources):
                 if screen:
                     hit["screen"] = screen
                 by_prop[p].append(hit)
-    return [{"pos": layout["props"][p], "prop": p, "model_expr": layout["exprs"][p], "bindings": by_prop[p]}
-            for p in sorted(layout["props"], key=lambda k: layout["props"][k])]
+    by_pos = {}
+    for p, positions in layout["props"].items():
+        for n in positions:
+            e = by_pos.setdefault(n, {"fields": [], "display": []})
+            if p not in e["fields"]:
+                e["fields"].append(p)
+            e["display"].extend(h for h in by_prop[p] if h not in e["display"])
+    return [{"pos": n, "fields": e["fields"], "display": e["display"]} for n, e in sorted(by_pos.items())]
 
 
 def uploads_in(unit, m):
@@ -583,8 +625,10 @@ def build_rows(screen, xaml_files, units):
         for f in (r["flows"] or []):
             f["response_fields"] = response_fields_of(f.pop("response_layout", None), sources)
             for item in f["request_fields"]:
-                expr = item["source"]
-                hit = next((b for b in own_bindings if b["path"] in (expr, re.sub(r"^this\.", "", expr))), None)
+                # source が (未設定) のときは項目名(JanCodes[0] など)で照合する。空白を除いて完全一致(部分一致はしない)
+                expr = item["field"] if item["source"] == "(未設定)" else item["source"]
+                key = re.sub(r"\s", "", expr)
+                hit = next((b for b in own_bindings if re.sub(r"\s", "", b["path"]) in (key, re.sub(r"^this\.", "", key))), None)
                 item["binding"] = {k: hit[k] for k in ("path", "element", "name", "line")} if hit else None
     unresolved = list({(u["file"], u["line"], u["reason"]): u for u in unresolved}.values())
     return rows, unresolved
