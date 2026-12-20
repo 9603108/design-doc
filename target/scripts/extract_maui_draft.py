@@ -361,22 +361,41 @@ def assemble(screen_rows):
     return {"events": events, "db_operations": db_operations, "event_processes": processes}
 
 
-def vm_source(xaml_path, project_root):
-    """XAML ルートの x:DataType（例 vm:ReceivingDetailViewModel）から ViewModels/<名前>.cs を探す。無ければ None。
+def vm_sources(xaml_path, project_root):
+    """XAML ルートの x:DataType（例 vm:InquiryShelfViewModel）のクラスを、ViewModels/ の全 .cs から探す。
+    そのクラスを宣言したファイルと、継承の基底クラスを宣言したファイルを返す（重複は除く）。無ければ []。
 
-    WHY: 画面と ViewModel の対応は XAML の x:DataType で決まる。ファイル名の規則に頼らない。
+    WHY: 1つの .cs に複数のクラスが並ぶ（InquiryResultViewModel.cs に基底と派生2つ）。ファイル名の規則では見つからない。
     呼出元: page_sources()。呼出先: なし。
     """
     name = ET.parse(xaml_path).getroot().attrib.get(X_DATA_TYPE, "").split(":")[-1].strip()
-    cand = os.path.join(project_root, "ViewModels", name + ".cs")
-    return cand if name and os.path.isfile(cand) else None
+    vm_dir = os.path.join(project_root, "ViewModels")
+    if not name or not os.path.isdir(vm_dir):
+        return []
+    files = [os.path.join(vm_dir, f) for f in sorted(os.listdir(vm_dir)) if f.endswith(".cs")]
+    decl = re.compile(r"\bclass\s+(\w+)\s*(?::\s*(\w+))?")
+    found, todo, seen = [], [name], set()
+    while todo and len(seen) < 10:
+        cls = todo.pop(0)
+        if cls in seen:
+            continue
+        seen.add(cls)
+        for path in files:
+            for line in read_lines(path):
+                m = decl.search(line)
+                if m and m.group(1) == cls:
+                    if path not in found:
+                        found.append(path)
+                    if m.group(2):
+                        todo.append(m.group(2))
+    return found
 
 
 def page_sources(xaml_path):
     """1画面の入力を作る。XAML、同名の code-behind（XAML のパス + .cs）、x:DataType の ViewModel。存在するものだけ返す。
 
     WHY: 画面ごとに設定ファイルを書かずに済ませる。XAML の親フォルダ（Views の親）を MAUI プロジェクトの根とみなす。
-    呼出元: main()・run_dir()。呼出先: vm_source()。
+    呼出元: main()・run_dir()。呼出先: vm_sources()。
     """
     xaml_path = os.path.abspath(xaml_path)
     project_root = os.path.dirname(os.path.dirname(xaml_path))
@@ -384,9 +403,7 @@ def page_sources(xaml_path):
     code_behind = xaml_path + ".cs"
     if os.path.isfile(code_behind):
         srcs.append(code_behind)
-    vm = vm_source(xaml_path, project_root)
-    if vm:
-        srcs.append(vm)
+    srcs.extend(p for p in vm_sources(xaml_path, project_root) if p not in srcs)
     return srcs
 
 
