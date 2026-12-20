@@ -28,6 +28,8 @@ sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))  
 import tempfile
 from pathlib import Path
 
+from _srctext import read_src_text  # WHY: 旧ソースが cp932 のとき UTF-8 だけだと読めないため、UTF-8 → cp932 の順で読む(_srctext.py)
+
 # TSX の文字列: 引用符の文字列 / テンプレート(${…} は定数部だけ残す) / JSX の文言(タグの間の字面)
 _QUOTED = re.compile(r'"((?:[^"\\\n]|\\.)*)"|\'((?:[^\'\\\n]|\\.)*)\'')
 _TEMPLATE = re.compile(r"`([^`]*)`")
@@ -298,8 +300,10 @@ def collect_source_strings(files):
     out = set()
     for f in files:
         try:
-            text = Path(f).read_text(encoding="utf-8")
-        except OSError:
+            text = read_src_text(f)
+        except (OSError, UnicodeDecodeError) as e:
+            # WHY: 黙って飛ばすと、読めなかった出典の文言が『無い』扱いになり、作り話の見逃しと誤検出の両方を生むため、理由を標準エラーに出す
+            print(f"[WARN] 読めないソース: {f}: {e}", file=sys.stderr)
             continue
         if str(f).endswith(".py"):
             try:
@@ -336,7 +340,7 @@ def collect_source_strings(files):
 def source_files(feat):
     """feat の照合に使うソースのパス(重複なし)。screen_config の source_files、中間 JSON の src[].file、
     backend の src の同じフォルダの .py(auth.py など補助モジュール)。呼出元: source_strings。"""
-    from _config_loader import INTERMEDIATE_DIR, get_source_files
+    from _config_loader import INTERMEDIATE_DIR, get_source_files, load_screen_config
     files = [p for p in get_source_files(feat)]
     jp = Path(INTERMEDIATE_DIR) / f"{feat}.json"
     if jp.exists():
@@ -351,6 +355,9 @@ def source_files(feat):
                 for v in n:
                     yield from walk(v)
         files += list(walk(json.loads(jp.read_text(encoding="utf-8"))))
+    # WHY: 相対の出典は project_root 基準で解決する(verify_intermediate の _resolve_src_file と同じ規則。案件ごとに絶対と相対が混ざるため)
+    root = load_screen_config(feat).get("project_root") or "."
+    files = [p if p.is_absolute() else Path(root) / p for p in files]
     files += [q for p in list(files) if p.suffix == ".py" and p.parent.is_dir() for q in p.parent.glob("*.py")]
     return list(dict.fromkeys(files))
 
