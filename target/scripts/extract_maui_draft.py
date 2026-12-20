@@ -91,16 +91,42 @@ def load_cs_units(paths):
     return units
 
 
+def xaml_lines_no_comments(path):
+    """XAML の行の一覧を返す。<!-- --> の中の文字は空白に置き換える(改行は残すので行番号は変わらない)。
+
+    WHY: 行番号を値の文字列で探すとき、コメントの中の同じ文字列に当たらないようにするため。
+    呼出元: xaml_items()・xaml_bindings()。
+    """
+    with open(path, encoding="utf-8") as f:
+        src = f.read()
+    blank = re.sub(r"<!--.*?-->", lambda m: re.sub(r"[^\n]", " ", m.group(0)), src, flags=re.S)
+    return blank.splitlines()
+
+
+def find_line(text, value, used):
+    """value を含む行のうち、同じ値で使っていない最初の行の番号を返す。無ければ 0。使った行は used に足す。
+
+    WHY: 同じ値の属性が複数ある(JAN 欄20件の Completed など)ときに先頭から探すと全部同じ行になるため、使った行を外して文書順に当てる。
+    呼出元: xaml_items()・xaml_bindings()。
+    """
+    taken = used.setdefault(value, set())
+    line = next((i for i, l in enumerate(text, 1) if f'"{value}"' in l and i not in taken), 0)
+    if line:
+        taken.add(line)
+    return line
+
+
 def xaml_items(path):
     """XAML の操作属性(イベント属性と Command の束ね)を、文書順の一覧にする。
 
     WHY: TapGestureRecognizer は x:Name を持たず名前は親の要素にあるため祖先をたどる。Button は祖先をたどらず、自分の x:Name か Text のみ。
-    行番号は ET が持たないので、属性の値を含む最初の行にする。表示文言 display は同じ要素の Text・Content・Title の値。
+    行番号は ET が持たないので、コメントを除いた行で、同じ値で使っていない最初に値を含む行にする(find_line)。表示文言 display は同じ要素の Text・Content・Title の値。
     """
-    text = read_lines(path)
+    text = xaml_lines_no_comments(path)
     root = ET.parse(path).getroot()
     parent = {c: p for p in root.iter() for c in p}
     items = []
+    used = {}
     for el in root.iter():
         for attr, value in el.attrib.items():
             a = local_name(attr)
@@ -114,7 +140,7 @@ def xaml_items(path):
             while node is not None and name is None:
                 name = node.attrib.get(X_NAME)
                 node = parent.get(node)
-            line = next((i for i, l in enumerate(text, 1) if f'"{value}"' in l), 0)
+            line = find_line(text, value, used)
             items.append({"name": name, "element": local_name(el.tag), "attr": a,
                           "handler": command_name(value) if a in COMMAND_ATTRS else value, "line": line,
                           "display": el.attrib.get("Text") or el.attrib.get("Content") or el.attrib.get("Title") or ""})
@@ -125,12 +151,13 @@ def xaml_bindings(path):
     """XAML の全要素の全属性のうち、値が {Binding で始まるものを文書順の一覧にする。
 
     目的: 画面項目が参照するバインディング名を、XAML から機械的に集める。
-    WHY: 読めない Binding 式は名前が決まらないので除く。行番号は ET が持たないので、xaml_items と同じく値を含む最初の行にする。
-    呼出先: read_lines・ET・local_name・X_NAME。この変更では既存の経路(main など)には接続していない。
+    WHY: 読めない Binding 式は名前が決まらないので除く。行番号は ET が持たないので、xaml_items と同じく、コメントを除いた行で、同じ値で使っていない最初の行にする。
+    呼出先: xaml_lines_no_comments・find_line・ET・local_name・X_NAME。この変更では既存の経路(main など)には接続していない。
     """
-    text = read_lines(path)
+    text = xaml_lines_no_comments(path)
     root = ET.parse(path).getroot()
     items = []
+    used = {}
     for el in root.iter():
         for value in el.attrib.values():
             if not value.startswith("{Binding"):
@@ -139,7 +166,7 @@ def xaml_bindings(path):
             m = re.search(r"Path=([^,}\s]+)", value) or re.match(r"\{Binding\s+([A-Za-z_][\w.\[\]]*)\s*(?:,|\})", value)
             if m is None:
                 continue
-            line = next((i for i, l in enumerate(text, 1) if f'"{value}"' in l), 0)
+            line = find_line(text, value, used)
             items.append({"path": m.group(1), "element": local_name(el.tag), "name": el.attrib.get(X_NAME),
                           "line": line, "display": el.attrib.get("Text", "")})
     return items
