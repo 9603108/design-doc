@@ -23,6 +23,8 @@ design-doc = 詳細設計書、basic-design = 概要設計書（対になる別�
   - `db_operations[].dataset` の論理テーブル名は、実テーブルの業務名で書く（仮表記は不可）。下書きの〈〉の印は業務の文か論理名に置き換える
   - `messages[].code` はメッセージID を書く（業務の文は入れない）
 
+.NET MAUI(C#・XAML)の画面で FTP のファイル交換を使うものも対象。
+
 **前提条件:**
 
 | 要るもの | 補足 |
@@ -523,6 +525,7 @@ export FEATURE_NAME="受注入力"   # 例: 受注入力 / 受注照会 / 顧客
 # 処理ステップを docx に出すには、merge_partials.py の後・Phase 4 の前に event_processes[].details を埋める（Step 3「Phase 1 の成果物の渡し方」）
 # React（TSX）の画面だけ: partial を作る前に下書きを機械で出す。受注入力のような HTML の画面では実行しない
 python3 target/scripts/extract_react_draft.py --config "target/intermediate/${FEATURE_NAME}_screen_config.json" --out "target/intermediate/${FEATURE_NAME}_react_draft.json"
+python3 target/scripts/extract_maui_draft.py --config "target/intermediate/${FEATURE_NAME}_screen_config.json" --out "target/intermediate/${FEATURE_NAME}_maui_draft.json"   # MAUI の画面だけ。FTP 交換の写し方は prompts/_MAUI.md を参照
 #   下書きの events（EV00 = 初期表示。マウント時に走る useEffect の呼出を集める。以降 EV01… の連番）を partial の events の土台にする（event_code は下書きのまま使う）
 #   手で書くのは業務語彙の文だけ（events の content・trigger の言い回し・details の業務の文・overview 等）。events と API の対応・呼出の行の並びと数は下の apply_react_draft.py が機械で当てはめる
 #   unresolved に出た箇所（解析できなかった所）は機械が埋めていないので、LLM がソースを読解して埋める。終了コード 1 は unresolved が1件以上ある意味

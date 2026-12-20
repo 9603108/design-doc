@@ -20,3 +20,9 @@
 ## 書かない欄
 - name・description・auth・related_*・transform_backend・response_to_screen_mapping・error_patterns(S2)
 - response_items の source・expression・type・src(extract_backend_draft.py の下書きから合成が入れる。書いても残らない)
+
+## MAUI の画面
+
+下書きが無いので、prompts/_MAUI.md の FTP 交換の写し方に従う。
+
+この節の入力は、上の欄が前提にする apis と backend のソースではなく、MAUI の画面のソース(XAML と C#)とする。欄の書き方は、上の api_spec・response_items の規則ではなく、prompts/_MAUI.md の § 2 に従う。
