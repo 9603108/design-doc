@@ -332,27 +332,50 @@ def vm_assignments(units):
     assigns = {}
     for unit in units:
         for line in unit["lines"]:
-            mm = re.match(r"^\s*(?:[\w.\[\]]+\.)?(\w+)\s*=\s*(?!=)(.+?)\s*;\s*$", line)
-            if mm and not line.lstrip().startswith("var "):
+            # WHY: 行末の // の注釈(例: Title = ...;   // lblTitle by TitleFlg)を外してから、代入の文として読む。外さないと注釈付きの代入を落とす。
+            code = re.sub(r"\s+//.*$", "", line)
+            mm = re.match(r"^\s*(?:[\w.\[\]]+\.)?(\w+)\s*=\s*(?!=)(.+?)\s*;\s*$", code)
+            if mm and not code.lstrip().startswith("var "):
                 assigns.setdefault(mm.group(1), []).append(mm.group(2))
     return assigns
 
 
-def bind_fields(path, layout, assigns):
+def field_origins(layout, assigns):
+    """VM の名前ごとに、その値を作る電文の項目名のリストを返す(代入を何段か経由するものを含む)。
+
+    目的: 画面の Binding が、代入を経由した先で電文の項目を使う場合も追えるようにする。
+    WHY: 項目は VM の私用フィールドや一時変数を経由して画面に出る。例: _datePtn = first.DatePtn; と IsPeriodEnabled = f(_datePtn); の組。
+    右辺の語が項目名(layout['props'])か、既に項目を持つ名前なら、左辺の名前も同じ項目を持つ。変化が無くなるまで繰り返す。
+    呼出元: response_fields_of()。呼出先: なし。戻り値: {名前: [項目名, ...]}(項目を持つ名前だけ)。
+    """
+    props = set(layout["props"])
+    origin = {}
+    changed = True
+    while changed:
+        changed = False
+        for lhs, exprs in assigns.items():
+            cur = set(origin.get(lhs, []))
+            for expr in exprs:
+                for w in re.findall(r"\w+", expr):
+                    if w in props:
+                        cur.add(w)
+                    cur.update(origin.get(w, []))
+            if cur != set(origin.get(lhs, [])):
+                origin[lhs] = sorted(cur)
+                changed = True
+    return origin
+
+
+def bind_fields(path, layout, origin):
     """Binding 式 path が指す項目から、電文のプロパティ名のリストを返す。
 
     目的: 画面の Binding が、どの電文プロパティを使うかを決める。
-    WHY: Binding の先頭語が代入で別の式に変わることがあるので、その式の .Name を1段だけ見る。
-    呼出先: なし。呼出元は本変更では未接続。戻り値は layout['props'] にある名前だけ。対応が無ければ []。
+    WHY: Binding の先頭語が代入で別の式に変わることがあるので、field_origins で推移的に元の項目を得る(1段では追えないため)。
+    呼出元: response_fields_of()。呼出先: なし。対応が無ければ []。
     """
     base = re.sub(r"\[[^\]]*\]$", "", path.rsplit(".", 1)[-1])
-    if base in assigns:
-        out = []
-        for expr in assigns[base]:
-            for w in re.findall(r"\.(\w+)", expr):
-                if w in layout["props"] and w not in out:
-                    out.append(w)
-        return out
+    if origin.get(base):
+        return list(origin[base])
     if "." in path and base in layout["props"]:
         return [base]
     return []
@@ -407,9 +430,10 @@ def response_fields_of(layout, sources):
         return []
     by_prop = {p: [] for p in layout["props"]}
     for screen, bindings, assigns in sources:
+        origin = field_origins(layout, assigns)
         for b in bindings:
             base = re.sub(r"\[[^\]]*\]$", "", b["path"].rsplit(".", 1)[-1])
-            for p in bind_fields(b["path"], layout, assigns):
+            for p in bind_fields(b["path"], layout, origin):
                 hit = {"path": b["path"], "element": b["element"], "name": b["name"], "line": b["line"],
                        "vm_expr": list(assigns.get(base, []))}
                 if screen:
@@ -558,6 +582,28 @@ def key_handlers(unit):
     return out
 
 
+def page_closure(units, xaml_files):
+    """応答を受けた画面から GoToAsync の遷移をたどり、到達できる画面を全部集める(推移閉包)。
+
+    目的: 応答の値が遷移の先の先の画面に表示される場合も、Binding を辿れるようにする。
+    WHY: 1段だけだと、一覧から明細へ渡った値の表示先(明細の Binding)が落ちる。自画面は含めない(循環しても止まる)。
+    戻り値: [(XAML のパス, そのページのコード units)]。到達できなければ []。
+    呼出元: build_rows()。呼出先: destination_pages()・load_cs_units()・page_sources()。
+    """
+    seen = {os.path.abspath(p) for p in xaml_files}
+    out, frontier = [], [(units, xaml_files)]
+    while frontier:
+        cur_units, cur_xaml = frontier.pop(0)
+        for xp in destination_pages(cur_units, cur_xaml):
+            if xp in seen:
+                continue
+            seen.add(xp)
+            dest_units = load_cs_units([s for s in page_sources(xp) if s.lower().endswith(".cs")])
+            out.append((xp, dest_units))
+            frontier.append((dest_units, [xp]))
+    return out
+
+
 def build_rows(screen, xaml_files, units):
     """EV00(初期表示)と項目ごとのイベントを作る。結べないものは unresolved に出し、events には入れない。
 
@@ -635,14 +681,13 @@ def build_rows(screen, xaml_files, units):
     # WHY: 応答側の画面対応は、流れごとの応答の欄(response_layout)を画面の全 Binding と VM の代入式に突き合わせて出す。
     # 流れの dict は assemble() が request_fields と同じ流儀で拾うので、ここで response_fields を足す。response_layout は内部用で出力に出さない。
     sources = [(None, [b for p in xaml_files for b in xaml_bindings(p)], vm_assignments(units))]
-    # WHY: 応答を受けた画面から遷移した先の画面に表示する場合もある。遷移先の XAML と VM も突き合わせる(1段だけ)。
+    # WHY: 応答を受けた画面から遷移した先の画面に表示する場合もある。遷移で到達する画面(推移閉包)の XAML と VM も突き合わせる。
     # 遷移先の XAML が解析できないときはここで止めず読み飛ばす(その画面は自分の実行で入力不正として報告される)。
-    for xp in destination_pages(units, xaml_files):
+    for xp, dest_units in page_closure(units, xaml_files):
         try:
             dest_binds = xaml_bindings(xp)
         except ET.ParseError:
             continue
-        dest_units = load_cs_units([s for s in page_sources(xp) if s.lower().endswith(".cs")])
         sources.append((os.path.basename(xp), dest_binds, vm_assignments(dest_units)))
     # WHY: 要求側の画面項目は、要求の各項目の式(source)が呼出元の画面の XAML の Binding のパスと文字列で完全一致するものだけを結ぶ(部分一致・推測はしない)。
     # 式の先頭の this. を除いた形も候補にする。複数一致したときは文書順の最初の1件。無ければ None。
