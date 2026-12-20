@@ -83,6 +83,12 @@ def classify_file(href_or_src: str) -> tuple:
         return ("js", _describe_js(href_or_src))
     if lower.endswith(".html"):
         return ("html", "HTMLファイル")
+    # 目的: .cs を C# コード、.xaml を XAML 画面として種別に載せる。
+    # 意味合い: 種別を空にせず、説明も付けて 'other' に落とさないため。
+    if lower.endswith(".cs"):
+        return ("cs", "C# コード")
+    if lower.endswith(".xaml"):
+        return ("xaml", "XAML 画面")
     if lower.endswith((".png", ".jpg", ".jpeg", ".gif", ".svg")):
         return ("image", "画像ファイル")
     return ("other", "")

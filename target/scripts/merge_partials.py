@@ -205,7 +205,7 @@ def _visibility(elements: list, env: dict) -> tuple:
     要素が複数あって結果が割れるときは「条件付き(式)」にする（どれが画面の項目かを推測しない）。
     WHY: 表示条件の鎖・disabled の式を state の初期値で評価し、評価できないものは「条件付き(式)」と書く。"""
     if not elements:
-        return "活性", "表示"  # 仮埋め（結ぶ要素が無い項目。B16 が全項目一色を検出する）
+        return "要確認", "要確認"  # 下書きに結ぶ要素が無い項目は仮埋めしない（要確認と書き、B16 が全項目一色を検出する）
     # WHY: 鎖が無い要素は visible_if（条件の式）で初期表示を決める。鎖だけを見ると「読込中…」が出ている扱いになる（run9）
     visible = {_VIS_LABEL[visible_initially(el, env)] for el in elements}
     active = {
