@@ -55,9 +55,13 @@ def command_name(value):
 def method_candidates(name):
     """Command の名前から探すメソッド名の候補。完全一致だけで照合する。末尾の Command を外した名も候補にする。
 
-    WHY: 生成型のコマンド(XCommand)は、メソッド X に対応することが多いため。
+    WHY: 生成型のコマンドは Async を外した名で作られるため。
     """
-    return [name] + ([name[: -len("Command")]] if name.endswith("Command") else [])
+    c = [name]
+    if name.endswith("Command"):
+        base = name[: -len("Command")]
+        c += [base, base + "Async"]
+    return c
 
 
 def action_of(it):
@@ -85,7 +89,7 @@ def load_cs_units(paths):
 def xaml_items(path):
     """XAML の操作属性(イベント属性と Command の束ね)を、文書順の一覧にする。
 
-    WHY: TapGestureRecognizer などは x:Name を持たず、名前は親の要素にある。祖先を上へたどって最初の x:Name を名前にする。
+    WHY: TapGestureRecognizer は x:Name を持たず名前は親の要素にあるため祖先をたどる。Button は祖先をたどらず、自分の x:Name か Text のみ。
     行番号は ET が持たないので、属性の値を含む最初の行にする。表示文言 display は同じ要素の Text・Content・Title の値。
     """
     text = read_lines(path)
@@ -97,7 +101,11 @@ def xaml_items(path):
             a = local_name(attr)
             if not (is_event_attr(a) or a in COMMAND_ATTRS):
                 continue
-            node, name = el, None
+            name = el.attrib.get(X_NAME)
+            if name is None and local_name(el.tag) == "Button":
+                text = el.attrib.get("Text", "")
+                name = None if text.startswith("{") else (text or None)
+            node = el if name is None and local_name(el.tag) == "TapGestureRecognizer" else None
             while node is not None and name is None:
                 name = node.attrib.get(X_NAME)
                 node = parent.get(node)
