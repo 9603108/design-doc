@@ -416,29 +416,56 @@ def destination_pages(units, xaml_files):
     return out
 
 
-def dialog_calls(units):
-    """各 unit のメソッド本体で _dialog.Show*Async( を呼ぶ行を、引数の語と同じメソッド内の代入つきで返す。
+_ASSIGN = re.compile(r'^(?:var\s+)?(?:[\w.\[\]]+\.)?(\w+)\s*=\s*(?!=)(.+?)\s*;$')
 
-    目的: ダイアログの文言に出る欄を、応答の欄(response_fields_of)に結ぶための材料を集める。
-    WHY: ダイアログは XAML の Binding を通らず VM の引数に直接出るので、Binding の突き合わせでは見つからない。
-    代入は var を含めて同じメソッド内から集める(field_origins の入力と同じ形)。
-    呼出元: build_rows()。呼出先: body_end()。戻り値: [{file, line, expr, names, assigns}]。
-    """
-    out = []
+def _joined_statements(lines):
+    out, buf, start = [], [], None
+    for i, l in enumerate(lines):
+        code = re.sub(r'\s+//.*$', '', l).strip()
+        if not code:
+            continue
+        if start is None:
+            start = i
+        buf.append(code)
+        if code.endswith((';', '{', '}')):
+            out.append((start, ' '.join(buf)))
+            buf, start = [], None
+    if buf:
+        out.append((start, ' '.join(buf)))
+    return out
+
+def dialog_calls(units):
+    # ダイアログ呼出しの引数の識別子と、その値の代入を集める。
+    # 文は複数行を連結して読む。識別子はそのメソッドの代入（var を含む）を先に、
+    # 無ければ VM 全体のフィールド・プロパティの代入で解く（C# のスコープどおり）。
+    out, seen = [], set()
     for unit in units:
-        for m in unit["methods"]:
-            lines = unit["lines"][m["line"] - 1:body_end(unit, m)]
-            assigns = {}
-            for l in lines:
-                code = re.sub(r"\s+//.*$", "", l)
-                mm = re.match(r"^\s*(?:var\s+)?(?:[\w.\[\]]+\.)?(\w+)\s*=\s*(?!=)(.+?)\s*;\s*$", code)
+        field_assigns, per_method = {}, []
+        for m in unit['methods']:
+            lines = unit['lines'][m['line'] - 1:body_end(unit, m)]
+            stmts = _joined_statements(lines)
+            per_method.append((m, stmts))
+            for _, s in stmts:
+                mm = _ASSIGN.match(s)
+                if mm and not s.startswith('var '):
+                    field_assigns.setdefault(mm.group(1), []).append(mm.group(2))
+        for m, stmts in per_method:
+            local = {}
+            for _, s in stmts:
+                mm = _ASSIGN.match(s)
                 if mm:
-                    assigns.setdefault(mm.group(1), []).append(mm.group(2))
-            for i, l in enumerate(lines):
-                call = re.search(r"_dialog\.Show\w*Async\(([^;]*)\)", l)
-                if call:
-                    out.append({"file": unit["file"], "line": m["line"] + i, "expr": l.strip(),
-                                "names": re.findall(r"[A-Za-z_]\w*", call.group(1)), "assigns": assigns})
+                    local.setdefault(mm.group(1), []).append(mm.group(2))
+            for start, s in stmts:
+                call = re.search(r'_dialog\.Show\w*Async\((.*)\)', s)
+                if not call:
+                    continue
+                line = m['line'] + start
+                if (unit['file'], line) in seen:
+                    continue
+                seen.add((unit['file'], line))
+                out.append({'file': unit['file'], 'line': line, 'expr': s,
+                            'names': re.findall(r'[A-Za-z_]\w*', call.group(1)),
+                            'assigns': {**field_assigns, **local}})
     return out
 
 
@@ -719,7 +746,8 @@ def build_rows(screen, xaml_files, units):
     sources = [(None, [b for p in xaml_files for b in xaml_bindings(p)], vm_assignments(units))]
     # WHY: 応答を受けた画面から遷移した先の画面に表示する場合もある。遷移で到達する画面(推移閉包)の XAML と VM も突き合わせる。
     # 遷移先の XAML が解析できないときはここで止めず読み飛ばす(その画面は自分の実行で入力不正として報告される)。
-    for xp, dest_units in page_closure(units, xaml_files):
+    closure = page_closure(units, xaml_files)
+    for xp, dest_units in closure:
         try:
             dest_binds = xaml_bindings(xp)
         except ET.ParseError:
@@ -730,7 +758,8 @@ def build_rows(screen, xaml_files, units):
     # request_fields のリストは assemble() がそのまま拾うので、項目の dict にキー binding を足す。
     own_bindings = sources[0][1]
     # WHY: ダイアログの引数の対応は全 unit の VM から集める(画面ごとの Binding には現れないため)。
-    dialogs = dialog_calls(units)
+    # WHY: 遷移先の VM のダイアログ引数も拾う(ダイアログは遷移先の VM に出ることがあるため)。
+    dialogs = dialog_calls(list(units) + [u for _, du in closure for u in du])
     for r in rows:
         for f in (r["flows"] or []):
             f["response_fields"] = response_fields_of(f.pop("response_layout", None), sources, dialogs)
