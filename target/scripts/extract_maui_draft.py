@@ -12,6 +12,7 @@
 対応規則(_MAUI.md の §1 と §2 に従う。この下書きは events の部分だけを書く)
 1. 操作の単位: XAML の x:Name 付き要素のイベント属性1つを、events の1行にする。初期表示(EV00)は除く。
 2. 動作の語: Clicked・Tapped は『タップ』(ACTION_BY_ATTR)。ほかのイベント属性は events に入れず unresolved に出す。スキャン・F キー押下は XAML のイベントからは出ないので、このスクリプトは作らない。
+   Command の束ね: Button・TapGestureRecognizer の Command はタップ。ほかの Command(ReturnCommand など)は動作の語が決まらないので unresolved に出す。
 3. 項目名と表示名: trigger の項目名は x:Name の値。ui_label は同じ要素の Text・Content・Title の値(無ければ空)。
 4. 動作場所: ハンドラ本体(1段先まで)にある UploadThenDownloadAsync の呼出しが有れば『サーバー(ファイル連携)』、無ければ『端末アプリ』。端末ファイル・定義のみは、このスクリプトでは判定しない。
 5. 初期表示(EV00): OnAppearing に結ぶ。画面の操作ではないので、動作は『初期表示』のまま。
@@ -33,11 +34,39 @@ from maui_xaml_scan import X_NAME, is_event_attr, local_name  # noqa: E402
 ACTION_BY_ATTR = {"Clicked": "タップ", "Tapped": "タップ"}
 # 初期表示(EV00)はこのハンドラ名に結ぶ
 INIT_HANDLER = "OnAppearing"
+COMMAND_ATTRS = {"Command", "ReturnCommand", "ActivateCommand"}
+TAP_ELEMENTS = {"Button", "TapGestureRecognizer"}
 
 
 def read_lines(path):
     with open(path, encoding="utf-8") as f:
         return f.read().splitlines()
+
+
+def command_name(value):
+    """{Binding X} または {Binding Source=..., Path=X} の X を返す。読めなければ None。
+
+    WHY: Path= を先に見る。Source={...} の中の語を名前と誤らないため。
+    """
+    m = re.search(r"Path=([A-Za-z_]\w*)", value) or re.search(r"Binding\s+([A-Za-z_]\w*)\b(?!\s*=)", value)
+    return m.group(1) if m else None
+
+
+def method_candidates(name):
+    """Command の名前から探すメソッド名の候補。完全一致だけで照合する。末尾の Command を外した名も候補にする。
+
+    WHY: 生成型のコマンド(XCommand)は、メソッド X に対応することが多いため。
+    """
+    return [name] + ([name[: -len("Command")]] if name.endswith("Command") else [])
+
+
+def action_of(it):
+    """操作属性 it の動作の語を返す。決められなければ None。呼出元: build_rows()。"""
+    if it["attr"] in ACTION_BY_ATTR:
+        return ACTION_BY_ATTR[it["attr"]]
+    if it["attr"] == "Command" and it["element"] in TAP_ELEMENTS:
+        return "タップ"
+    return None
 
 
 def load_cs_units(paths):
@@ -54,21 +83,27 @@ def load_cs_units(paths):
 
 
 def xaml_items(path):
-    """XAML の x:Name 付き要素のイベント属性を、文書順の一覧にする。
+    """XAML の操作属性(イベント属性と Command の束ね)を、文書順の一覧にする。
 
-    WHY: maui_xaml_scan.scan_file は要素と x:Name を結ばないため、同じ要素の名前と属性を ET で一緒に読む。
-    行番号は ET が持たないので、属性の値を含む最初の行にする。
-    表示文言 display は同じ要素の Text・Content・Title の値。
+    WHY: TapGestureRecognizer などは x:Name を持たず、名前は親の要素にある。祖先を上へたどって最初の x:Name を名前にする。
+    行番号は ET が持たないので、属性の値を含む最初の行にする。表示文言 display は同じ要素の Text・Content・Title の値。
     """
     text = read_lines(path)
+    root = ET.parse(path).getroot()
+    parent = {c: p for p in root.iter() for c in p}
     items = []
-    for el in ET.parse(path).getroot().iter():
+    for el in root.iter():
         for attr, value in el.attrib.items():
-            if not is_event_attr(local_name(attr)):
+            a = local_name(attr)
+            if not (is_event_attr(a) or a in COMMAND_ATTRS):
                 continue
+            node, name = el, None
+            while node is not None and name is None:
+                name = node.attrib.get(X_NAME)
+                node = parent.get(node)
             line = next((i for i, l in enumerate(text, 1) if f'"{value}"' in l), 0)
-            items.append({"name": el.attrib.get(X_NAME), "element": local_name(el.tag),
-                          "attr": local_name(attr), "handler": value, "line": line,
+            items.append({"name": name, "element": local_name(el.tag), "attr": a,
+                          "handler": command_name(value) if a in COMMAND_ATTRS else value, "line": line,
                           "display": el.attrib.get("Text") or el.attrib.get("Content") or el.attrib.get("Title") or ""})
     return items
 
@@ -87,9 +122,14 @@ def body_end(unit, m):
 def uploads_in(unit, m):
     """メソッド m の本体にある UploadThenDownloadAsync 呼出を、流れ名(flow)と出典つきで返す。"""
     end = body_end(unit, m)
-    # WHY: maui_cs_scan の firstArg は引数の生の文字列で、文字列リテラルなら引用符が付く。流れ名は引用符を外した名前にする。
-    return [{"file": unit["file"], "line": u["line"], "flow": u["firstArg"].strip('"')}
-            for u in unit["uploads"] if m["line"] <= u["line"] <= end]
+    # WHY: firstArg は引数の生の文字列。文字列リテラルの時だけ流れ名にする。式は流れ名にせず、式を残して unresolved に出す。
+    out = []
+    for u in unit["uploads"]:
+        if m["line"] <= u["line"] <= end:
+            lit = re.fullmatch(r'"([^"\\]*)"', u["firstArg"])
+            out.append({"file": unit["file"], "line": u["line"],
+                        "flow": lit.group(1) if lit else None, "expr": u["firstArg"]})
+    return out
 
 
 def flows_of(units, handler):
@@ -97,7 +137,11 @@ def flows_of(units, handler):
 
     呼出元: build_rows()。ハンドラの定義が無いときは None(呼出元が unresolved に出す)。
     """
-    hits = find_methods(units, handler)
+    hits = []
+    for cand in method_candidates(handler):
+        hits = find_methods(units, cand)
+        if hits:
+            break
     if not hits:
         return None
     unit, m = hits[0]
@@ -131,20 +175,29 @@ def build_rows(screen, xaml_files, units):
             if not it["name"]:
                 unresolved.append({"file": base, "line": it["line"], "reason": "ソースで判断できなかった所: x:Name の無い要素のイベント属性"})
                 continue
-            if it["attr"] not in ACTION_BY_ATTR:
+            action = action_of(it)
+            if action is None:
                 unresolved.append({"file": base, "line": it["line"],
-                                   "reason": f"ソースで判断できなかった所: 動作の語に当たらないイベント属性 {it['attr']}"})
+                                   "reason": f"ソースで判断できなかった所: 動作の語に当たらない属性 {it['attr']}"})
+                continue
+            if it["handler"] is None:
+                unresolved.append({"file": base, "line": it["line"],
+                                   "reason": f"ソースで判断できなかった所: Command の名前が読めない({it['attr']})"})
                 continue
             flows = flows_of(units, it["handler"])
             if flows is None:
                 unresolved.append({"file": base, "line": it["line"],
                                    "reason": f"ソースで判断できなかった所: ハンドラ {it['handler']} の定義が .cs に無い"})
                 continue
-            action = ACTION_BY_ATTR[it["attr"]]
+            for f in flows:
+                if f["flow"] is None:
+                    unresolved.append({"file": f["file"], "line": f["line"],
+                                       "reason": f"ソースで判断できなかった所: 流れ名が式({f['expr']})"})
             rows.append({"code": f"EV{len(rows):02d}",
                          "trigger": f"{screen}の[項目番号]{it['name']}を{action}する。",
                          "action": action, "ui_label": it["display"], "file": base,
                          "line": it["line"], "handler": it["handler"], "flows": flows})
+    unresolved = list({(u["file"], u["line"], u["reason"]): u for u in unresolved}.values())
     return rows, unresolved
 
 
@@ -160,6 +213,8 @@ def assemble(screen_rows):
                        "classification": "サーバー(ファイル連携)" if r["flows"] else "端末アプリ", "ui_label": r["ui_label"],
                        "source": {"file": r["file"], "line": r["line"], "handler": r["handler"]}, "src": []})
         for c in r["flows"]:
+            if c["flow"] is None:
+                continue
             op = ops.setdefault(c["flow"], {"trigger_events": [], "call_sites": []})
             if r["code"] not in op["trigger_events"]:
                 op["trigger_events"].append(r["code"])
@@ -168,7 +223,7 @@ def assemble(screen_rows):
                 op["call_sites"].append(site)
         processes.append({"event_code": r["code"], "src": [],
                           "details": [f"・{f} の要求ファイルをリクエストする"
-                                      for f in dict.fromkeys(c["flow"] for c in r["flows"])]})
+                                      for f in dict.fromkeys(c["flow"] for c in r["flows"] if c["flow"] is not None)]})
     db_operations = [{"api_endpoint": {"action": k, "trigger_events": v["trigger_events"],
                                        "call_sites": v["call_sites"]}} for k, v in ops.items()]
     return {"events": events, "db_operations": db_operations, "event_processes": processes}
