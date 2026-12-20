@@ -30,12 +30,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from maui_cs_scan import scan_file as cs_scan  # noqa: E402
 from maui_xaml_scan import X_NAME, is_event_attr, local_name  # noqa: E402
 
+# 画面と ViewModel の対応を表す XAML の属性（x:DataType）
+X_DATA_TYPE = "{http://schemas.microsoft.com/winfx/2009/xaml}DataType"
+
 # XAML のイベント属性から動作の語を選ぶ表。_MAUI.md §1 の3語のうち、XAML から出るのはタップだけ。ここに無い属性は unresolved に出す
 ACTION_BY_ATTR = {"Clicked": "タップ", "Tapped": "タップ"}
 # 初期表示(EV00)はこのハンドラ名に結ぶ
 INIT_HANDLER = "OnAppearing"
 COMMAND_ATTRS = {"Command", "ReturnCommand", "ActivateCommand"}
 TAP_ELEMENTS = {"Button", "TapGestureRecognizer"}
+# 操作のハンドラから FTP 呼出までたどる段数の上限（ハンドラ本体を0段目とする）
+MAX_DEPTH = 4
 
 
 def read_lines(path):
@@ -141,8 +146,9 @@ def uploads_in(unit, m):
 
 
 def flows_of(units, handler):
-    """ハンドラの本体の UploadThenDownloadAsync 呼出を返す。本体に無ければ、ハンドラが呼ぶ1段先のメソッドを見る。
+    """ハンドラの本体の UploadThenDownloadAsync 呼出を返す。本体に無ければ呼出先を MAX_DEPTH 段まで広げてたどる。
 
+    WHY: 画面の操作から FTP 呼出までは、ViewModel の中で何段か挟まる。1段だけでは見つからない。
     呼出元: build_rows()。ハンドラの定義が無いときは None(呼出元が unresolved に出す)。
     """
     hits = []
@@ -152,18 +158,50 @@ def flows_of(units, handler):
             break
     if not hits:
         return None
-    unit, m = hits[0]
-    found = uploads_in(unit, m)
-    if found:
-        return found
     names = {x["name"] for u in units for x in u["methods"]}
-    text = "\n".join(unit["lines"][m["line"] - 1:body_end(unit, m)])
-    callees = [n for n in dict.fromkeys(re.findall(r"\b(\w+)\s*\(", text))
-               if n in names and n != handler]
-    for callee in callees:
-        for cu, cm in find_methods(units, callee):
-            found += uploads_in(cu, cm)
+    found, seen = [], set()
+    frontier = hits[:1]
+    for _ in range(MAX_DEPTH + 1):
+        nxt = []
+        for unit, m in frontier:
+            key = (unit["file"], m["line"])
+            if key in seen:
+                continue
+            seen.add(key)
+            found += uploads_in(unit, m)
+            text = "\n".join(unit["lines"][m["line"] - 1:body_end(unit, m)])
+            for callee in dict.fromkeys(re.findall(r"\b(\w+)\s*\(", text)):
+                if callee in names and callee != handler:
+                    nxt += find_methods(units, callee)
+        if found or not nxt:
+            break
+        frontier = nxt
     return found
+
+
+def key_handlers(unit):
+    """コードビハインドの PdaKey.Fn の case から、押したときに呼ばれるコマンド名（または await するメソッド名）を拾う。
+
+    WHY: F キー押下は XAML のイベントに出ない。_MAUI.md §1 の動作の語（F キー押下）に当てるため、コードビハインドを読む。
+    キーの直後の同じ行か、続く3行の中で最初に見つかった呼出を、そのキーの操作先とする。次の case や break に当たれば止める。
+    呼出元: build_rows()。呼出先: なし。
+    戻り: [(キー名, 呼出し名, 行番号)]。
+    """
+    key_re = re.compile(r"PdaKey\.(F\d+)\b")
+    cmd_re = re.compile(r"\b(\w+Command)\.Execute\(")
+    await_re = re.compile(r"\bawait\s+(\w+)\(")
+    out, lines = [], unit["lines"]
+    for i, l in enumerate(lines):
+        for m in key_re.finditer(l):
+            window = [l[m.end():]] + lines[i + 1:i + 4]
+            for j, text in enumerate(window):
+                c = cmd_re.search(text) or await_re.search(text)
+                if c:
+                    out.append((m.group(1), c.group(1), i + 1 + j))
+                    break
+                if "break;" in text or "case " in text:
+                    break
+    return out
 
 
 def build_rows(screen, xaml_files, units):
@@ -205,6 +243,30 @@ def build_rows(screen, xaml_files, units):
                          "trigger": f"{screen}の[項目番号]{it['name']}を{action}する。",
                          "action": action, "ui_label": it["display"], "file": base,
                          "line": it["line"], "handler": it["handler"], "flows": flows})
+    # F キー押下の操作（コードビハインドの PdaKey.Fn の case）を、XAML の操作と同じく行にする
+    for u in units:
+        if not u["file"].endswith(".xaml.cs"):
+            continue
+        for key, handler, line in key_handlers(u):
+            flows = flows_of(units, handler)
+            if flows is None:
+                unresolved.append({"file": u["file"], "line": line,
+                                   "reason": f"ソースで判断できなかった所: ハンドラ {handler} の定義が .cs に無い({key})"})
+                continue
+            for f in flows:
+                if f["flow"] is None:
+                    unresolved.append({"file": f["file"], "line": f["line"],
+                                       "reason": f"ソースで判断できなかった所: 流れ名が式({f['expr']})"})
+            rows.append({"code": f"EV{len(rows):02d}", "trigger": f"{screen}の[キー]{key}を押下する。",
+                         "action": "F キー押下", "ui_label": key, "file": u["file"],
+                         "line": line, "handler": handler, "flows": flows})
+    # WHY: 操作からたどれなかった FTP 呼出を黙って落とさず unresolved に出す
+    attached = {(f["file"], f["line"]) for r in rows for f in (r["flows"] or [])}
+    for u in units:
+        for call in u["uploads"]:
+            if (u["file"], call["line"]) not in attached:
+                unresolved.append({"file": u["file"], "line": call["line"],
+                                   "reason": f"ソースで判断できなかった所: 画面の操作から追えない FTP 呼出(第1引数 {call['firstArg']})"})
     unresolved = list({(u["file"], u["line"], u["reason"]): u for u in unresolved}.values())
     return rows, unresolved
 
@@ -237,37 +299,121 @@ def assemble(screen_rows):
     return {"events": events, "db_operations": db_operations, "event_processes": processes}
 
 
+def vm_source(xaml_path, project_root):
+    """XAML ルートの x:DataType（例 vm:ReceivingDetailViewModel）から ViewModels/<名前>.cs を探す。無ければ None。
+
+    WHY: 画面と ViewModel の対応は XAML の x:DataType で決まる。ファイル名の規則に頼らない。
+    呼出元: page_sources()。呼出先: なし。
+    """
+    name = ET.parse(xaml_path).getroot().attrib.get(X_DATA_TYPE, "").split(":")[-1].strip()
+    cand = os.path.join(project_root, "ViewModels", name + ".cs")
+    return cand if name and os.path.isfile(cand) else None
+
+
+def page_sources(xaml_path):
+    """1画面の入力を作る。XAML、同名の code-behind（XAML のパス + .cs）、x:DataType の ViewModel。存在するものだけ返す。
+
+    WHY: 画面ごとに設定ファイルを書かずに済ませる。XAML の親フォルダ（Views の親）を MAUI プロジェクトの根とみなす。
+    呼出元: main()・run_dir()。呼出先: vm_source()。
+    """
+    xaml_path = os.path.abspath(xaml_path)
+    project_root = os.path.dirname(os.path.dirname(xaml_path))
+    srcs = [xaml_path]
+    code_behind = xaml_path + ".cs"
+    if os.path.isfile(code_behind):
+        srcs.append(code_behind)
+    vm = vm_source(xaml_path, project_root)
+    if vm:
+        srcs.append(vm)
+    return srcs
+
+
+def run_one(screen, srcs, out_path):
+    """1画面を解析し、下書きを out_path に書く。戻りは (events の件数, unresolved の件数)。
+
+    呼出元: main()・run_dir()。呼出先: build_rows()・load_cs_units()・assemble()。
+    """
+    rows, unresolved = build_rows(
+        screen,
+        [s for s in srcs if s.lower().endswith(".xaml")],
+        load_cs_units([s for s in srcs if s.lower().endswith(".cs")]))
+    out = assemble(rows)
+    out["unresolved"] = unresolved
+    with open(out_path, "w", encoding="utf-8") as f:
+        json.dump(out, f, ensure_ascii=False, indent=2)
+    return len(out.get("events", [])), len(unresolved)
+
+
+def run_dir(views_dir, out_dir):
+    """Views 配下の *Page.xaml を1画面ずつ下書きにし、<画面名>_maui_draft.json を out_dir に書く。
+
+    戻り: 0 = 全画面で unresolved が0件、1 = unresolved が1件以上、2 = 解析できない XAML がある。
+    1画面の失敗で止めず、残りも作る。
+    呼出元: main()。呼出先: page_sources()・run_one()。
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    code = 0
+    for name in sorted(os.listdir(views_dir)):
+        if not name.endswith("Page.xaml"):
+            continue
+        screen = name[: -len(".xaml")]
+        try:
+            n_events, n_unresolved = run_one(
+                screen, page_sources(os.path.join(views_dir, name)),
+                os.path.join(out_dir, screen + "_maui_draft.json"))
+        except ET.ParseError as e:
+            print(f"[入力不正] {name}: XAML の解析に失敗: {e}")
+            code = 2
+            continue
+        print(f"{name}: events={n_events} unresolved={n_unresolved}")
+        if n_unresolved and code == 0:
+            code = 1
+    return code
+
+
 def main(argv=None):
-    """CLI の入口。入力を検め、解析して下書きを書き、終了コード 0/1/2 を返す。"""
+    """CLI の入口。--config（1画面、従来どおり）・--page（1画面。関連ファイルを自動で見つける）・--dir（Views の *Page.xaml を全部）。終了コード 0/1/2 を返す。"""
     p = argparse.ArgumentParser(description="MAUI(XAML と C#)の画面から Phase 1 の下書き JSON を作る")
-    p.add_argument("--config", required=True, help="screen_config.json のパス")
-    p.add_argument("--out", required=True, help="出力する下書き JSON のパス")
+    p.add_argument("--config", help="screen_config.json のパス（1画面）")
+    p.add_argument("--page", help="画面の XAML のパス。code-behind と ViewModel を自動で見つける")
+    p.add_argument("--dir", help="Views フォルダ。配下の *Page.xaml を全部、下書きにする")
+    p.add_argument("--out", help="--config・--page の出力 JSON のパス")
+    p.add_argument("--out-dir", help="--dir の出力フォルダ")
+    p.add_argument("--screen-name", help="--page の画面名。既定は XAML のファイル名（拡張子を除く）")
     args = p.parse_args(argv)
-    try:
-        with open(args.config, encoding="utf-8") as f:
-            cfg = json.load(f)
-    except (OSError, json.JSONDecodeError) as e:
-        print(f"[入力不正] {args.config}: {e}", file=sys.stderr)
+    if sum(1 for m in (args.config, args.page, args.dir) if m) != 1:
+        print("[入力不正] --config・--page・--dir のどれか1つを指定する", file=sys.stderr)
         return 2
-    screen = cfg.get("screen_name", "")
-    srcs = [os.path.expanduser(os.path.expandvars(s)) for s in cfg.get("source_files", []) if s]
+    if args.dir:
+        if not args.out_dir:
+            print("[入力不正] --dir には --out-dir が要る", file=sys.stderr)
+            return 2
+        return run_dir(args.dir, args.out_dir)
+    if not args.out:
+        print("[入力不正] --config・--page には --out が要る", file=sys.stderr)
+        return 2
+    try:
+        if args.page:
+            srcs = page_sources(args.page)
+            screen = args.screen_name or os.path.splitext(os.path.basename(args.page))[0]
+        else:
+            with open(args.config, encoding="utf-8") as f:
+                cfg = json.load(f)
+            screen = cfg.get("screen_name", "")
+            srcs = [os.path.expanduser(os.path.expandvars(s)) for s in cfg.get("source_files", []) if s]
+    except (OSError, json.JSONDecodeError, ET.ParseError) as e:
+        print(f"[入力不正] {e}", file=sys.stderr)
+        return 2
     missing = [s for s in srcs if not os.path.isfile(s)]
     if not screen or not srcs or missing:
         print(f"[入力不正] screen_name が無いか、source_files が空か無いファイルがある: {missing}", file=sys.stderr)
         return 2
     try:
-        rows, unresolved = build_rows(
-            screen,
-            [s for s in srcs if s.lower().endswith(".xaml")],
-            load_cs_units([s for s in srcs if s.lower().endswith(".cs")]))
+        _, n_unresolved = run_one(screen, srcs, args.out)
     except ET.ParseError as e:
         print(f"[入力不正] XAML の解析に失敗: {e}", file=sys.stderr)
         return 2
-    out = assemble(rows)
-    out["unresolved"] = unresolved
-    with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(out, f, ensure_ascii=False, indent=2)
-    return 1 if unresolved else 0
+    return 1 if n_unresolved else 0
 
 
 if __name__ == "__main__":
