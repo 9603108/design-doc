@@ -10,13 +10,13 @@
       maui_cs_scan.py(scan_file)。標準ライブラリのみを使う。
 
 対応規則(_MAUI.md の §1 と §2 に従う。この下書きは events の部分だけを書く)
-1. 操作の単位: XAML の x:Name 付き要素のイベント属性1つを、events の1行にする。初期表示(EV00)は除く。
-2. 動作の語: Clicked・Tapped は『タップ』、ReturnCommand（Enter）は『Enter 押下』(ACTION_BY_ATTR)。ほかのイベント属性は events に入れず unresolved に出す。スキャン・F キー押下は XAML のイベントからは出ないので、このスクリプトは作らない。
-   Command の束ね: Button・TapGestureRecognizer の Command はタップ。ほかの Command(ReturnCommand など)は動作の語が決まらないので unresolved に出す。
-3. 項目名と表示名: trigger の項目名は x:Name の値。ui_label は同じ要素の Text・Content・Title の値(無ければ空)。
+1. 操作の単位: XAML のイベント属性・Command のバインド1つを、events の1行にする(x:Name の無い要素も、Command のバインド名からハンドラを結べれば1行にする)。初期表示(EV00)は除く。
+2. 動作の語: Clicked・Tapped は『タップ』、ReturnCommand（Enter）は『Enter 押下』、x:Name の無い SwipeGestureRecognizer の Command は『スワイプ(上)』『スワイプ(下)』(Direction=Up・Down)、x:Name の無い TapGestureRecognizer の Command は『行タップ』(ACTION_BY_ATTR)。ほかのイベント属性は events に入れず unresolved に出す。スキャン・F キー押下は XAML のイベントからは出ないので、このスクリプトは作らない。
+   Command の束ね: Button・TapGestureRecognizer の Command はタップ(親に x:Name がある場合)。ほかの Command(ActivateCommand など)は動作の語が決まらないので unresolved に出す。
+3. 項目名と表示名: trigger の項目名は x:Name の値。x:Name が無い要素は xaml_items の決め方(スワイプは『親タグの上/下スワイプ』、行タップは『行』、ReturnCommand は親要素の x:Name か要素の種類)。ui_label は同じ要素の Text・Content・Title の値(無ければ空)。
 4. 動作場所: ハンドラ本体(1段先まで)にある UploadThenDownloadAsync の呼出しが有れば『サーバー(ファイル連携)』、無ければ『端末アプリ』。端末ファイル・定義のみは、このスクリプトでは判定しない。
 5. 初期表示(EV00): OnAppearing に結ぶ。画面の操作ではないので、動作は『初期表示』のまま。
-6. 結べないもの: x:Name の無い要素・ハンドラが .cs に無い・タップに当たらない属性は、unresolved に『ソースで判断できなかった所』と理由を書く。events には入れない。
+6. 結べないもの: 動作の語が決まらない属性(x:Name の無い Button の Command・ActivateCommand・Direction が Up・Down 以外など)・Command の名前が読めない・ハンドラが .cs に無いものは、unresolved に『ソースで判断できなかった所』と理由を書く。events には入れない。
 7. FTP 交換: 流れ名は db_operations に残すだけ。要求(st_)と応答(ed_)の対、結果送信(Up_)、db_operations の分け方は、このスクリプトは作らず、prompts/_MAUI.md の §2 に従って書く。
 """
 import argparse
@@ -34,7 +34,13 @@ from maui_xaml_scan import X_NAME, is_event_attr, local_name  # noqa: E402
 X_DATA_TYPE = "{http://schemas.microsoft.com/winfx/2009/xaml}DataType"
 
 # XAML のイベント属性から動作の語を選ぶ表。_MAUI.md §1 の3語のうち、XAML から出るのはタップだけ。ここに無い属性は unresolved に出す
-ACTION_BY_ATTR = {"Clicked": "タップ", "Tapped": "タップ", "ReturnCommand": "Enter 押下"}
+# 追加分: xaml_items が x:Name の無い要素に付ける key(SwipeUp・SwipeDown・RowTap)も同じ表で引く
+ACTION_BY_ATTR = {"Clicked": "タップ", "Tapped": "タップ", "ReturnCommand": "Enter 押下",
+                  "SwipeUp": "スワイプ(上)", "SwipeDown": "スワイプ(下)", "RowTap": "行タップ"}
+# SwipeGestureRecognizer の Direction から項目名に使う日本語を選ぶ表(Up・Down 以外は動作の語が決まらず unresolved に出る)
+SWIPE_LABEL = {"Up": "上", "Down": "下"}
+# x:Name を持たず、親の要素の x:Name を項目名にするジェスチャー要素
+GESTURE_ELEMENTS = {"TapGestureRecognizer", "SwipeGestureRecognizer"}
 # 初期表示(EV00)はこのハンドラ名に結ぶ
 INIT_HANDLER = "OnAppearing"
 COMMAND_ATTRS = {"Command", "ReturnCommand", "ActivateCommand"}
@@ -70,9 +76,12 @@ def method_candidates(name):
 
 
 def action_of(it):
-    """操作属性 it の動作の語を返す。決められなければ None。呼出元: build_rows()。"""
-    if it["attr"] in ACTION_BY_ATTR:
-        return ACTION_BY_ATTR[it["attr"]]
+    """操作属性 it の動作の語を返す。決められなければ None。呼出元: build_rows()。
+
+    WHY: key(xaml_items が決める。スワイプ・行タップは Direction などを含む)を先に引く。x:Name 付きの要素は key が属性名のままなので従来と同じ結果になる。
+    """
+    if it["key"] in ACTION_BY_ATTR:
+        return ACTION_BY_ATTR[it["key"]]
     if it["attr"] == "Command" and it["element"] in TAP_ELEMENTS:
         return "タップ"
     return None
@@ -119,12 +128,25 @@ def find_line(text, value, used):
 def xaml_items(path):
     """XAML の操作属性(イベント属性と Command の束ね)を、文書順の一覧にする。
 
-    WHY: TapGestureRecognizer は x:Name を持たず名前は親の要素にあるため祖先をたどる。Button は祖先をたどらず、自分の x:Name か Text のみ。
+    WHY: TapGestureRecognizer・SwipeGestureRecognizer は x:Name を持たず名前は親の要素にあるため祖先をたどる。Button は祖先をたどらず、自分の x:Name か Text のみ。
     行番号は ET が持たないので、コメントを除いた行で、同じ値で使っていない最初に値を含む行にする(find_line)。表示文言 display は同じ要素の Text・Content・Title の値。
+    x:Name が最後まで無い要素の項目名の決め方(x:Name が付く要素の出力は変えない):
+      SwipeGestureRecognizer の Command: 『親タグの種類の上/下スワイプ』(例 Gridの上スワイプ)。key は Swipe+Direction。
+      TapGestureRecognizer の Command: 『行』(一覧の行のタップ)。key は RowTap。
+      ReturnCommand: 直上の親要素(.GestureRecognizers など属性要素は飛ばす)の x:Name。無ければ自分の要素の種類(例 AppEntry)。
+    key は ACTION_BY_ATTR を引く語。x:Name があるときや上記に当たらないときは属性名のまま。
     """
     text = xaml_lines_no_comments(path)
     root = ET.parse(path).getroot()
     parent = {c: p for p in root.iter() for c in p}
+
+    def owner_of(node):
+        """node の祖先のうち、属性要素(Grid.GestureRecognizers など)でない最初の要素。"""
+        p = parent.get(node)
+        while p is not None and "." in local_name(p.tag):
+            p = parent.get(p)
+        return p
+
     items = []
     used = {}
     for el in root.iter():
@@ -132,16 +154,30 @@ def xaml_items(path):
             a = local_name(attr)
             if not (is_event_attr(a) or a in COMMAND_ATTRS):
                 continue
+            tag = local_name(el.tag)
             name = el.attrib.get(X_NAME)
-            if name is None and local_name(el.tag) == "Button":
+            key = a
+            if name is None and tag == "Button":
                 label = el.attrib.get("Text", "")
                 name = None if label.startswith("{") else (label or None)
-            node = el if name is None and local_name(el.tag) == "TapGestureRecognizer" else None
+            node = el if name is None and tag in GESTURE_ELEMENTS else None
             while node is not None and name is None:
                 name = node.attrib.get(X_NAME)
                 node = parent.get(node)
+            if name is None and a == "Command":
+                if tag == "SwipeGestureRecognizer":
+                    d = el.attrib.get("Direction", "")
+                    key = f"Swipe{d}"
+                    own = owner_of(el)
+                    if own is not None and d in SWIPE_LABEL:
+                        name = f"{local_name(own.tag)}の{SWIPE_LABEL[d]}スワイプ"
+                elif tag == "TapGestureRecognizer":
+                    key, name = "RowTap", "行"
+            elif name is None and a == "ReturnCommand":
+                own = owner_of(el)
+                name = (own.attrib.get(X_NAME) if own is not None else None) or tag
             line = find_line(text, value, used)
-            items.append({"name": name, "element": local_name(el.tag), "attr": a,
+            items.append({"name": name, "element": tag, "attr": a, "key": key,
                           "handler": command_name(value) if a in COMMAND_ATTRS else value, "line": line,
                           "display": el.attrib.get("Text") or el.attrib.get("Content") or el.attrib.get("Title") or ""})
     return items
