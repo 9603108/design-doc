@@ -404,7 +404,11 @@ def main():
     })
     write_json(directory / f"{feature}_project_config.json", project)
     write_json(state_file, {
-        "meta": {"frontend_files": [{"file": Path(file).name, "path": file, "type": "xaml" if file.endswith(".xaml") else "cs",
+        # WHY: 1.1 の表は kind を種別、path をパスとして出す(generate_docx.js の §1.1)。絶対パスは端末ごとに違い
+        #      読者に意味が無いので、MAUI のソースの最上位(Views の1つ上)からの相対パスで出す。最上位の外にあるファイルは名前だけにする。
+        "meta": {"frontend_files": [{"file": Path(file).name, "kind": "xaml" if file.endswith(".xaml") else "cs",
+                                     "path": (Path(file).relative_to(Path(args.page).parent.parent).as_posix()
+                                              if Path(file).is_relative_to(Path(args.page).parent.parent) else Path(file).name),
                                      "description": "画面定義" if file.endswith(".xaml") else "画面の実装"}
                                     for file in draft["source_files"]],
                  "screen_name": screen_name, "source_kind": "maui"},
