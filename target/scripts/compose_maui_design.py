@@ -12,6 +12,7 @@ from _maui_design_facts import (
     ENTRY_TYPES, alert_messages, binding_path, code_without_comments, processing_facts, ref, xaml_layout,
 )
 from _units import split_partials
+from extract_maui_draft import vm_sources
 
 
 def write_json(path, value):
@@ -557,6 +558,44 @@ ITEM_FIELD_TEXT = {"item_name": "論理名", "active": "初期表示時の活性
                    "initial_value": "初期表示時の値", "remarks": "項目の動作の補足(備考)"}
 
 
+def _screen_label(screen_name):
+    """ファイル説明の文頭に置く画面の呼び方。論理名が「〜画面」で終わるときは重ねず、未定なら「この画面」にする。"""
+    name = screen_name.removesuffix("画面")
+    return "この画面" if name in ("", "論理名未定", "未確定") else f"{name}画面"
+
+
+def file_rows(page, draft, screen_name, descriptions, review):
+    """1.1 の表の行(file・kind・path・description)を返す。説明は読者(業務担当者・設計者)がファイルの役割を分かる日本語1文にする。
+
+    WHY: 「画面定義」「画面の実装」のような種類名だけの固定文では、ファイルごとの役割が分からない。
+    画面の XAML・code-behind・x:DataType の ViewModel の3種は、画面の論理名から機械で文にする。
+    それ以外(基底 ViewModel と Services など)は、案件設定 file_descriptions(ファイル名→日本語1文)から引く。
+    辞書に無いファイルは固定文に落とさず、確認項目 FILE.<ファイル名> にして未確定にする(回答は answers.json で取り込む)。
+    接続: main が呼ぶ。ViewModel の特定は extract_maui_draft.vm_sources(解析と同じ規則)。
+    """
+    page = os.path.abspath(page)
+    root = Path(page).parent.parent
+    label = _screen_label(screen_name)
+    view_model = next(iter(vm_sources(page, str(root))), None)
+    rows = []
+    for file in [*draft["source_files"], *draft.get("related_files", [])]:
+        name = Path(file).name
+        if file.endswith(".xaml"):
+            text = f"{label}の配置の定義。題名の帯・入力欄と表示欄・操作キーの帯の並びを決める。"
+        elif file.endswith(".xaml.cs"):
+            text = f"{label}の操作(キーの入力・入力欄の移動)を受け、画面の処理へ渡す。"
+        elif view_model and Path(file) == Path(view_model):
+            text = f"{label}の入力値の保持と、確定などの操作の処理。"
+        elif name in descriptions:
+            text = descriptions[name]
+        else:
+            text = review.decide(f"FILE.{name}", "このファイルの役割(業務担当者向けの日本語1文)", {"src": ref(file, 1)})
+        rows.append({"file": name, "kind": "xaml" if file.endswith(".xaml") else "cs",
+                     "path": Path(file).relative_to(root).as_posix() if Path(file).is_relative_to(root) else name,
+                     "description": text})
+    return rows
+
+
 def review_rows(questions, layout, fronts, events, apis, screen_name):
     """確認項目を『項目・処理』『確認事項』の文にして返す。戻り: {確認項目の id: (target, display)}。
 
@@ -597,6 +636,8 @@ def review_rows(questions, layout, fronts, events, apis, screen_name):
                     "destination": "応答の反映先の名称",
                     "upload": "結果送信を起動する操作", "file_name": "要求・応答ファイルの名前の組み立ての確認"}.get(m[2], q["question"])
             target, display = "ファイル連携", f"{m[1]} {api.get(m[1], {}).get('name', '')}: {what}"
+        elif m := re.fullmatch(r"FILE\.(.+)", key):
+            target, display = "構成ファイル", f"{m[1]}: ファイルの役割の説明(1文)"
         elif key.startswith("extraction."):
             # WHY: 抽出器が書いた具体的な理由(どのメソッドのどの呼出しの何が読めないか)をそのまま確認事項にする。
             #      理由が無い旧形式の確認項目だけ従来の文面にする。
@@ -663,6 +704,9 @@ def main():
     dictionary = project.get("maui_approved_names", {})
     if not isinstance(dictionary, dict) or any(not business_name(value) for value in dictionary.values()):
         raise ValueError("maui_approved_names の値には日本語の論理名が必要")
+    descriptions = project.get("file_descriptions", {})
+    if not isinstance(descriptions, dict) or any(not business_name(value) for value in descriptions.values()):
+        raise ValueError("file_descriptions の値には日本語の説明が必要")
     fingerprint = digest({"inputs": hashes, "project_config": sha256(project_config_bytes).hexdigest()})
     approved = read_json(args.answers) if args.answers else {"input_hash": fingerprint, "answers": {}}
     if (not isinstance(approved, dict) or set(approved) != {"input_hash", "answers"}
@@ -685,6 +729,7 @@ def main():
     for i, unknown in enumerate(draft["unresolved"], 1):
         review.decide(f"extraction.{i}", "未確定の操作または連携を確認する", {**unknown,
                       "src": ref(paths.get(unknown["file"], unknown["file"]), unknown["line"])})
+    frontend_files = file_rows(args.page, draft, screen_name, descriptions, review)
     pending = review.export(directory)
     shown = review_rows(pending, layout, fronts, events, apis, screen_name)
     parts, unknown = split_partials({"screen_layout": layout, "events": events, "event_processes": details,
@@ -703,16 +748,8 @@ def main():
     write_json(state_file, {
         # WHY: 1.1 の表は kind を種別、path をパスとして出す(generate_docx.js の §1.1)。絶対パスは端末ごとに違い
         #      読者に意味が無いので、MAUI のソースの最上位(Views の1つ上)からの相対パスで出す。最上位の外にあるファイルは名前だけにする。
-        "meta": {"frontend_files": [{"file": Path(file).name, "kind": "xaml" if file.endswith(".xaml") else "cs",
-                                     "path": (Path(file).relative_to(Path(args.page).parent.parent).as_posix()
-                                              if Path(file).is_relative_to(Path(args.page).parent.parent) else Path(file).name),
-                                     "description": "画面定義" if file.endswith(".xaml") else "画面の実装"}
-                                    for file in draft["source_files"]]
-                                   # WHY: 画面が使う Services のファイル(extract_maui_draft が related_files に集める)。解析の入力ではないので入力ハッシュには入れない。
-                                   + [{"file": Path(file).name, "kind": "cs",
-                                       "path": Path(file).relative_to(Path(args.page).parent.parent).as_posix(),
-                                       "description": "画面が使う部品"}
-                                      for file in draft.get("related_files", [])],
+        # WHY: 画面が使う Services のファイル(extract_maui_draft が related_files に集める)も file_rows が並べる。解析の入力ではないので入力ハッシュには入れない。
+        "meta": {"frontend_files": frontend_files,
                  "screen_name": screen_name, "source_kind": "maui"},
         "sections": {"initialization": {"overview": events[0]["content"], "items": initialization},
                      "trigger_groups": groups, "front_processes": fronts, "backend_processes": list(backends.values()),
