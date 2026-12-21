@@ -18,6 +18,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _config_loader import INTERMEDIATE_DIR, load_screen_config
+from _srctext import read_src_text  # WHY: 案件のソースを UTF-8 → cp932 の順で読む(_srctext.py)。旧ソースの非 UTF-8 でも落とさない
 from run_units import load_units, owner_of
 
 # WHY: 判定の文脈として src の前後 2 行を見せる。主抜粋は 40 行で打ち切り、判定の入力を小さく保つ
@@ -242,19 +243,28 @@ def _candidates(merged, react=None):
 
 
 def _read_lines(path, cache):
-    """ファイルの行の一覧(キャッシュ付き)。読めなければ None。"""
+    """ファイルの行の一覧(キャッシュ付き)。開けなければ None。UTF-8 にも cp932 にも読めないときは UnicodeDecodeError を上げる。"""
     if path not in cache:
         try:
-            cache[path] = path.read_text(encoding="utf-8", errors="replace").splitlines()
+            cache[path] = read_src_text(path).splitlines()
         except OSError:
             cache[path] = None
     return cache[path]
 
 
+_NAME_HITS = {}  # ファイル名 → 案件ソース内の一致の控え（_resolve の探索結果）
+
 def _resolve(src_file, project_root):
     path = Path(src_file)
     if not path.is_absolute():
         path = Path(project_root or ".") / path
+        if not path.is_file() and project_root:
+            # WHY: 出典の file がファイル名だけ（例 MainMenuPage.xaml）のとき、案件のソースの下に同じ名前が1つだけあればそれを読む。MAUI は Views/・Services/ などに分けて置くため、project_root 直下では見つからない。
+            key = (str(project_root), path.name)
+            if key not in _NAME_HITS:
+                _NAME_HITS[key] = [p for p in Path(project_root).rglob(path.name) if p.is_file()]
+            if len(_NAME_HITS[key]) == 1:
+                path = _NAME_HITS[key][0]
     return path
 
 

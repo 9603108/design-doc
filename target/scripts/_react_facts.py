@@ -14,6 +14,10 @@ API を呼ぶ操作の .then / .catch / .finally、または try / catch / final
 出力は {"failure_effects": [...]} だけ。既存キーは変えない(足すだけ)。
 selftest: python3 _react_facts.py --selftest
 
+【分割(途中)】
+一部の機能を機能別の _react_facts_*.py に移した(core: 括弧の道具 / scan: TSX の走査 / effects: 失敗時の効果 / fetch: 取得の順)。
+移した名前は下の import で再輸出し、外からの _react_facts.X の参照を保つ。残りの機能はこのファイルに残る。
+
 【限界】
 - 1つの本体(texts の1要素)につき、最初の失敗経路(.catch 付きの chain か try/catch)だけを見る。
 - 呼出は直前の識別子を API 関数名とする(call)。action 文字列は写さない(analyze_sources の calls を参照)。
@@ -24,353 +28,25 @@ import sys
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))  # G17: python3 -I でも同じフォルダの import を通す
 import tempfile
 from pathlib import Path
+from _srctext import read_src_text  # 案件のソースを UTF-8 → cp932 の順で読む(_srctext.py)。WHY: 旧ソースの非 UTF-8 でも落とさない
 
-# useState の状態名と setter 名の対。setter → state の写像を作る(呼出元: _setter_map)
-_STATE = re.compile(r"\bconst\s*\[\s*([A-Za-z_$][\w$]*)\s*,\s*([A-Za-z_$][\w$]*)\s*\]\s*=\s*useState\b")
-# 直前が . でない識別子の呼出(.then( などのメソッド呼出は除く)
-_CALL = re.compile(r"(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(")
-_CATCH_BLOCK = re.compile(r"\s*catch\s*(?:\([^)]*\))?\s*\{")
-_FINALLY_BLOCK = re.compile(r"\s*finally\s*\{")
-_CHAIN = re.compile(r"\.(then|catch|finally)\s*\(")
-# 引数の先頭の (x) => / x => の x(on_success_from の「d.」を外すため)
-_LAMBDA_PARAM = re.compile(r"\s*\(?\s*([A-Za-z_$][\w$]*)\s*\)?\s*=>\s*")
-# const d = await ...(try 形で、受け取った応答の変数名)
-_AWAIT_VAR = re.compile(r"\bconst\s+([A-Za-z_$][\w$]*)\s*=\s*await\b")
-_MEMBER = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*")
-
-
-def _end(text, i):
-    """text[i] の開き括弧に対応する閉じ括弧の位置を返す。文字列リテラル内の括弧は数えない。見つからなければ末尾。"""
-    depth, quote, esc = 0, None, False
-    for j in range(i, len(text)):
-        c = text[j]
-        if quote is not None:
-            if esc:
-                esc = False
-            elif c == "\\":
-                esc = True
-            elif c == quote:
-                quote = None
-            continue
-        if c in "\"'`":
-            quote = c
-        elif c in "([{":
-            depth += 1
-        elif c in ")]}":
-            depth -= 1
-            if depth == 0:
-                return j
-    return len(text) - 1
+# 移した機能の再輸出(外からの _react_facts.X 参照を保つ)
+from _react_facts_core import _CALL, _end, _uniq, _split_top, _top_colon
+from _react_facts_effects import (
+    _STATE, _CHAIN, _CATCH_BLOCK, _FINALLY_BLOCK, _LAMBDA_PARAM, _AWAIT_VAR, _MEMBER, _IDENT,
+    _member_of, _setter_map, _set_calls, object_fields, _promise_chain, _try_chain, _failure_of, extract,
+)
+from _react_facts_fetch import (
+    _EFFECT, _EFFECT_ARGS, _IDENT_ONLY, _line_span, _effect_groups,
+    fetch_plan, add_fetch_order_step, initial_fetches,
+)
+from _react_facts_scan import (
+    _USESTATE, _expr_end, _tag_end, _open_stack, _top_q, _scope_after_params,
+)
 
 
-def _uniq(xs):
-    return list(dict.fromkeys(xs))
 
 
-def _member_of(expr, par):
-    """set の引数 expr が「par.<メンバー連鎖>」なら <メンバー連鎖> を返す。par 無し・par だけ・式の場合は None。
-
-    意味合い: 応答の何を state に入れたか(shops ← rows)の事実。単純なメンバーでなければ推測で埋めない。
-    """
-    if not par or not expr.startswith(par + "."):
-        return None
-    rest = expr[len(par) + 1:]
-    return rest if _MEMBER.fullmatch(rest) else None
-
-
-def _setter_map(sources):
-    """画面の TSX/JSX から setter 名 → state 名の写像を作る。呼出元: extract()。"""
-    m = {}
-    for p in sources:
-        if Path(p).suffix in (".tsx", ".jsx"):
-            for s in _STATE.finditer(Path(p).read_text(encoding="utf-8")):
-                m[s.group(2)] = s.group(1)
-    return m
-
-
-def _set_calls(seg, setters):
-    """seg の中の setX(式) を [(state, 式の文字列), ...] の出現順で返す。"""
-    out = []
-    for m in _CALL.finditer(seg):
-        if m.group(1) in setters:
-            e = _end(seg, m.end() - 1)
-            out.append((setters[m.group(1)], seg[m.end():e].strip()))
-    return out
-
-
-_IDENT = re.compile(r"[A-Za-z_$][\w$]*")
-
-
-def object_fields(sources):
-    """setX({ k, k2: v }) の引数の欄ごとに、入った識別子の写像 {"state.欄": "識別子"} を返す。呼出元: extract_react_draft._state_names()。
-
-    意味合い: `applied.from` のような state の中の欄が、どの state(画面項目)の値で入ったかの事実。
-    WHY: 表示の確定(setApplied({ from, to }))で入った値を辿れば、ファイル名の式の欄を画面項目名に言い換えられる。
-         同じ欄へ別の識別子が入るときは写さない(決まらないものを推測で埋めない)。...の展開は欄の事実ではないので飛ばす。
-    """
-    setters = _setter_map(sources)
-    seen = {}
-    for p in sources:
-        if Path(p).suffix not in (".tsx", ".jsx"):
-            continue
-        for st, arg in _set_calls(Path(p).read_text(encoding="utf-8"), setters):
-            if not (arg.startswith("{") and arg.endswith("}")):
-                continue
-            for part in _split_top(arg[1:-1]):
-                i = _top_colon(part)
-                key, val = (part[:i], part[i + 1:]) if i >= 0 else (part, part)
-                key, val = key.strip(), val.strip()
-                if _IDENT.fullmatch(key) and _IDENT.fullmatch(val):
-                    seen.setdefault(f"{st}.{key}", set()).add(val)
-    return {k: next(iter(v)) for k, v in seen.items() if len(v) == 1}
-
-
-def _promise_chain(b, setters):
-    """本体 b の最初の .then/.catch/.finally の並びを読む。.catch が無ければ None。
-
-    意味合い: 失敗時に書く state(on_failure)と、成功時に書く state(on_success)の差が「前の値が残る」事実になる。
-    """
-    m = _CHAIN.search(b)
-    if not m:
-        return None
-    head = b[:m.start()]
-    names = [n for n in _CALL.findall(head) if n not in setters]
-    stop = b.find(";", m.start())
-    stop = len(b) if stop < 0 else stop
-    seg = b[m.start():stop]
-    parts = {"then": [], "catch": [], "finally": []}
-    for pm in _CHAIN.finditer(seg):
-        e = _end(seg, pm.end() - 1)
-        parts[pm.group(1)].append(seg[pm.end():e])
-    if not parts["catch"]:
-        return None
-    succ = _uniq([st for a in parts["then"] for st, _ in _set_calls(a, setters)])
-    succ_from = {}
-    for a in parts["then"]:
-        lp = _LAMBDA_PARAM.match(a)
-        par = lp.group(1) if lp else ""
-        for st, v in _set_calls(a, setters):
-            succ_from.setdefault(st, _member_of(v, par))
-    fails = [sc for a in parts["catch"] for sc in _set_calls(a, setters)]
-    fail = _uniq([st for st, _ in fails])
-    return {
-        "call": names[-1] if names else "",
-        "before_call": [f"{st}={v}" for st, v in _set_calls(head, setters)],
-        "on_success": succ,
-        "on_failure": fail,
-        "in_finally": [f"{st}={v}" for a in parts["finally"] for st, v in _set_calls(a, setters)],
-        "untouched_on_failure": [s for s in succ if s not in fail],
-        "failure_text": fails[0][1] if fails else "",
-        "failure_state": fails[0][0] if fails else "",
-        "on_success_from": succ_from,
-        "start": m.start(),
-        "end": stop,
-    }
-
-
-def _try_chain(b, setters):
-    """本体 b の try / catch / finally を読む。try が無い、または catch が無ければ None。"""
-    tm = re.search(r"\btry\s*\{", b)
-    if not tm:
-        return None
-    tb = tm.end() - 1
-    te = _end(b, tb)
-    cm = _CATCH_BLOCK.match(b, te + 1)
-    if not cm:
-        return None
-    cb = cm.end() - 1
-    ce = _end(b, cb)
-    fm = _FINALLY_BLOCK.match(b, ce + 1)
-    fin_body = b[fm.end():_end(b, fm.end() - 1)] if fm else ""
-    end = _end(b, fm.end() - 1) + 1 if fm else ce + 1
-    awaits = re.findall(r"await\s+([A-Za-z_$][\w$]*)\s*\(", b[tb:te])
-    fails = _set_calls(b[cb:ce], setters)
-    fail = _uniq([st for st, _ in fails])
-    succ = _uniq([st for st, _ in _set_calls(b[tb:te], setters)])
-    av = _AWAIT_VAR.search(b[tb:te])
-    par = av.group(1) if av else ""
-    succ_from = {}
-    for st, v in _set_calls(b[tb:te], setters):
-        succ_from.setdefault(st, _member_of(v, par))
-    return {
-        "call": awaits[-1] if awaits else "",
-        "before_call": [f"{st}={v}" for st, v in _set_calls(b[:tm.start()], setters)],
-        "on_success": succ,
-        "on_failure": fail,
-        "in_finally": [f"{st}={v}" for st, v in _set_calls(fin_body, setters)],
-        "untouched_on_failure": [s for s in succ if s not in fail],
-        "failure_text": fails[0][1] if fails else "",
-        "failure_state": fails[0][0] if fails else "",
-        "on_success_from": succ_from,
-        "start": tm.start(),
-        "end": end,
-    }
-
-
-def _failure_of(b, setters):
-    """本体 b から失敗経路を1つ読む。promise の chain を先に見て、無ければ try/catch を見る。"""
-    return _promise_chain(b, setters) or _try_chain(b, setters)
-
-
-def extract(links, sources):
-    """links(analyze_sources の戻り)と画面の TSX から {"failure_effects": [...]} を返す。
-
-    呼出元: extract_react_draft.main()。意味合い: API を呼ぶイベントごとに、失敗時の state の動きを出す。
-    event_code は extract_react_draft.build_draft と同じ振り方(attr=mount が EV00、以降 EV01…)。
-    src は本体の文字列の出現位置から行を出す(本体がファイルに無い・一意に決まらない場合は付けない)。
-    """
-    setters = _setter_map(sources)
-    out = []
-    n = 0
-    for link in links:
-        if link["attr"] == "mount":
-            code = "EV00"
-        else:
-            n += 1
-            code = f"EV{n:02d}"
-        if not link.get("file") or not link.get("texts"):
-            continue
-        # 目的: API 呼出の有無で絞らない。失敗経路(.catch・try/catch)は本体に在る時点で取得の経路なので、そのまま読む
-        ftext = Path(link["file"]).read_text(encoding="utf-8")
-        seen = set()
-        for b in link["texts"]:
-            f = _failure_of(b, setters)
-            if not f:
-                continue
-            pos = ftext.find(b)
-            src = []
-            if pos >= 0:
-                s, e = pos + f["start"], pos + f["end"]
-                src = [{"file": link["file"], "line_start": ftext.count("\n", 0, s) + 1,
-                        "line_end": ftext.count("\n", 0, max(s, e - 1)) + 1}]
-            key = (code, f["call"], tuple(f["on_failure"]), tuple(f["before_call"]), tuple(f["in_finally"]))
-            if key in seen:
-                continue
-            seen.add(key)
-            entry = {"event": code}
-            for k in ("call", "before_call", "on_success", "on_failure", "in_finally",
-                      "untouched_on_failure", "failure_text", "failure_state", "on_success_from"):
-                entry[k] = f[k]
-            entry["src"] = src
-            out.append(entry)
-    return {"failure_effects": out}
-
-
-_EFFECT = re.compile(r"\buseEffect\s*\(")
-_EFFECT_ARGS = re.compile(r"([\s\S]*?)\s*,\s*\[([^\]]*)\]\s*,?\s*$")
-_IDENT_ONLY = re.compile(r"[A-Za-z_$][\w$]*")
-
-
-def _line_span(p, text, body):
-    """本体の文字列の出現位置を {file, line_start, line_end} にする。見つからなければ None。"""
-    s = text.find(body)
-    if s < 0 or not body:
-        return None
-    return {"file": str(p), "line_start": text.count("\n", 0, s) + 1,
-            "line_end": text.count("\n", 0, s + len(body) - 1) + 1}
-
-
-def _effect_groups(p, text, api_names):
-    """TSX の useEffect ごとに、本体(引数が関数名ならその定義)が呼ぶ API 関数名を [{calls, body, src}] で返す。
-
-    意味合い: 別々の useEffect は React が待たずに起動する(並行)。1つの本体の中の並びは mode の判定に使う。
-    api_names に無い呼出は数えない(推測で足さない)。
-    """
-    out = []
-    for m in _EFFECT.finditer(text):
-        po = m.end() - 1
-        am = _EFFECT_ARGS.match(text[po + 1:_end(text, po)])
-        if not am:
-            continue
-        arg = am.group(1).strip()
-        body = arg
-        if _IDENT_ONLY.fullmatch(arg):
-            dm = re.search(r"\b(?:const|function)\s+" + re.escape(arg) + r"\b[^{]*\{", text)
-            if not dm:
-                continue
-            bo = dm.end() - 1
-            body = text[bo:_end(text, bo) + 1]
-        calls = _uniq([n for n in _CALL.findall(body) if n in api_names])
-        if calls:
-            out.append({"calls": calls, "body": body, "deps": am.group(2).strip(), "src": _line_span(p, text, body)})
-    return out
-
-
-def fetch_plan(sources, api_names):
-    """初期表示(EV00)の取得が並行か順かを返す。取得が無ければ None。
-
-    呼出元: extract_react_draft.main()(events[0].fetch_plan に入れる)。
-    mode: parallel(別々の useEffect / Promise.all / 待たずに続けて呼ぶ)、serial(await や .then で待ってから次を呼ぶ)、single(1件)。
-    groups: 呼出の並び(parallel は同じ群が同時、serial は1件ずつ)。
-    """
-    groups = []
-    for p in sources:
-        if Path(p).suffix in (".tsx", ".jsx"):
-            groups += _effect_groups(p, Path(p).read_text(encoding="utf-8"), set(api_names))
-    if not groups:
-        return None
-    srcs = [g["src"] for g in groups if g["src"]]
-    if len(groups) >= 2:
-        return {"mode": "parallel", "groups": [g["calls"] for g in groups],
-                "basis": "別々の useEffect で起動し、先の完了を待たない", "src": srcs}
-    g = groups[0]
-    calls, body = g["calls"], g["body"]
-    if len(calls) < 2:
-        return {"mode": "single", "groups": [calls], "basis": "取得は1件", "src": srcs}
-    if "Promise.all" in body:
-        return {"mode": "parallel", "groups": [calls], "basis": "Promise.all で並行に待つ", "src": srcs}
-    if re.search(r"\bawait\b|\.then\s*\(", body):
-        return {"mode": "serial", "groups": [[c] for c in calls],
-                "basis": "同じ本体で応答を待ってから次を呼ぶ", "src": srcs}
-    return {"mode": "parallel", "groups": [calls], "basis": "同じ本体で待たずに続けて呼ぶ", "src": srcs}
-
-
-def add_fetch_order_step(steps, plan):
-    """初期処理の steps に、取得の順(fetch_plan.mode)の書き方が無ければ、スクリプトが1行足す。足したら True。
-
-    WHY: 初期表示の取得が並行か順かは TSX から機械で決まる事実(fetch_plan)なので、モデルに書かせず
-    スクリプトが入れる(verify_vs_source の [取得順] が見る語と同じ: parallel=「並行」、serial=「待って」)。
-    呼出元: migrate_v17_to_v18.build_front_processes(initial_processes[].steps を再採番する前に呼ぶ)。
-    足す位置は最初の backend_call の直前。backend_call が2件未満・mode が single/None・既に語がある steps は触らない。
-    文は、各 backend_call の description の末尾「…を取得する」を落とした名前から作る(API 名・「リクエスト」は入れない)。
-    """
-    mode = (plan or {}).get("mode")
-    if mode not in ("parallel", "serial"):
-        return False
-    idx = [i for i, s in enumerate(steps) if s.get("kind") == "backend_call" or s.get("backend_call")]
-    if len(idx) < 2:
-        return False
-    text = " ".join(str(s.get("description")) for s in steps)
-    if (mode == "parallel" and re.search(r"並行|同時", text)) or (mode == "serial" and "待って" in text):
-        return False
-    names = [re.sub(r"(を取得|を呼び出)(する|します)?$", "", str(steps[i].get("description") or "").strip()) for i in idx]
-    if not all(names):
-        return False
-    if mode == "parallel":
-        desc = "、".join(names[:-1]) + "と" + names[-1] + "の取得は並行して進める(先の応答を待たない)"
-    else:
-        desc = names[0] + "の応答を待って" + "、その応答を待って".join(n + "を取得する" for n in names[1:])
-    # WHY: 取得の順は画面の状態を変えない(データ読込)。state_update にすると状態更新の手順に見える(docx の種別は「データ読込」)。
-    steps.insert(idx[0], {"kind": "data_load", "description": desc})
-    return True
-
-
-def initial_fetches(sources, api_names):
-    """初期表示で起動する useEffect ごとの API 呼出を {"initial_fetches": [...]} で返す。
-
-    呼出元: extract_react_draft.main()。意味合い: 「初期表示で何の API を呼ぶか」を一覧にして、EV00 の発火(mount)と
-    backend_call の漏れを verify 側が突き合わせる土台にする。effect は出現順の番号、deps は useEffect の依存配列の原文。
-    api_names に無い呼出は出さない(fetch_plan と同じ。推測で足さない)。
-    """
-    out = []
-    for p in sources:
-        if Path(p).suffix in (".tsx", ".jsx"):
-            for gi, g in enumerate(_effect_groups(p, Path(p).read_text(encoding="utf-8"), set(api_names)), 1):
-                out += [{"call": c, "effect": gi, "deps": g["deps"], "src": g["src"]} for c in g["calls"]]
-    return {"initial_fetches": out}
-
-
-_USESTATE = re.compile(r"\bconst\s*\[\s*([A-Za-z_$][\w$]*)\s*,\s*([A-Za-z_$][\w$]*)\s*\]\s*=\s*useState\b")
 _LITERAL_INIT = re.compile(r"""true|false|null|undefined|-?\d+(?:\.\d+)?|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|\[\s*\]""")
 _FN_DEF = re.compile(r"\b(?:function\s+(\w+)|const\s+(\w+)\s*=\s*(?:async\s*)?\()")
 
@@ -429,7 +105,7 @@ def state_initials(sources):
     for p in sources:
         if Path(p).suffix not in (".tsx", ".jsx"):
             continue
-        text = Path(p).read_text(encoding="utf-8")
+        text = read_src_text(p)
         today = _today_fns(text)
         for m in _USESTATE.finditer(text):
             i = m.end()
@@ -477,54 +153,8 @@ def outcomes(link, sources):
 
 
 _CSV_FN = re.compile(r"const\s+(\w+)\s*=\s*\(\)\s*=>\s*\{")
-
-
-def _split_top(s):
-    """s を深さ0のカンマで割る(文字列の中のカンマは数えない)。空の部分は捨てる。"""
-    parts, depth, quote, cur = [], 0, None, []
-    for c in s:
-        if quote:
-            cur.append(c)
-            if c == quote:
-                quote = None
-            continue
-        if c in "\"'`":
-            quote = c
-        elif c in "([{":
-            depth += 1
-        elif c in ")]}":
-            depth -= 1
-        elif c == "," and depth == 0:
-            parts.append("".join(cur).strip())
-            cur = []
-            continue
-        cur.append(c)
-    last = "".join(cur).strip()
-    if last:
-        parts.append(last)
-    return parts
-
-
 _JOIN = re.compile(r'(\w+|\])\s*\.join\(\s*"((?:[^"\\]|\\.)*)"\s*\)')
 _LINE_FN = re.compile(r"const\s+(\w+)\s*=\s*\((\w+)\s*(?::[^,)]*)?,[^)]*\)\s*=>\s*\[")
-
-
-def _top_colon(s):
-    """s の深さ0・文字列の外にある最初の `:`(三項の else 側の手前)の位置。無ければ -1。"""
-    depth, quote = 0, None
-    for i, c in enumerate(s):
-        if quote:
-            if c == quote:
-                quote = None
-        elif c in "\"'`":
-            quote = c
-        elif c in "([{":
-            depth += 1
-        elif c in ")]}":
-            depth -= 1
-        elif c == ":" and depth == 0:
-            return i
-    return -1
 
 
 def _csv_col(el, rp, qn):
@@ -630,7 +260,7 @@ def csv_exports(links, sources):
     for p in sources:
         if Path(p).suffix not in (".tsx", ".jsx"):
             continue
-        text = Path(p).read_text(encoding="utf-8")
+        text = read_src_text(p)
         if "new Blob(" not in text:
             continue
         b = text.find("new Blob(")
@@ -655,28 +285,6 @@ def csv_exports(links, sources):
 
 _CALC = re.compile(r"\bcalc\s*:\s*\((\w+)\)\s*=>\s*")
 _SPEC_OBJ = re.compile(r"\{\s*label:\s*\"([^\"]*)\"([^{}]*)\}")
-
-
-def _expr_end(text, i):
-    """text[i] から始まる式の終わり(深さ0のカンマ、または対の無い閉じ括弧の位置)を返す。文字列の中は数えない。"""
-    depth, quote = 0, None
-    for j in range(i, len(text)):
-        c = text[j]
-        if quote:
-            if c == quote:
-                quote = None
-        elif c in "\"'`":
-            quote = c
-        elif c in "([{":
-            depth += 1
-        elif c in ")]}":
-            if depth == 0:
-                return j
-            depth -= 1
-        elif c == "," and depth == 0:
-            return j
-    return len(text)
-
 
 def _operand_guards(expr, par, ops):
     """式の各オペランド(par.列)が、値の欠損を num(・Number(・?? 0・|| 0 で受けているかを {列: "num"|"none"} で返す。
@@ -716,7 +324,7 @@ def calc_candidates(sources):
     for p in sources:
         if Path(p).suffix not in (".tsx", ".jsx"):
             continue
-        text = Path(p).read_text(encoding="utf-8")
+        text = read_src_text(p)
         names = _col_names(text)
         for m in _CALC.finditer(text):
             s, e = m.end(), _expr_end(text, m.end())
@@ -763,7 +371,7 @@ def validation_candidates(sources):
     for p in sources:
         if Path(p).suffix not in (".tsx", ".jsx"):
             continue
-        lines = Path(p).read_text(encoding="utf-8").splitlines()
+        lines = read_src_text(p).splitlines()
 
         def add(kind, field, cond, no):
             # 同じ (kind, 行) は1回(一行に属性が複数あっても候補は1件)
@@ -849,69 +457,6 @@ def _select_options(p, text, e):
     return {"options": options, "map": mp}
 
 
-def _tag_end(text, i):
-    """text[i] の `<` から始まる開きタグの終わりの `>` の位置。属性値の {…} と引用符の中の `>`(=> など)は数えない。"""
-    j = i
-    while j < len(text):
-        c = text[j]
-        if c == "{":
-            j = _end(text, j)
-        elif c in "\"'":
-            j = text.find(c, j + 1)
-            if j < 0:
-                break
-        elif c == ">":
-            return j
-        j += 1
-    return len(text) - 1
-
-
-def _open_stack(text, pos):
-    """text[:pos] を前から読み、まだ閉じていない ( と { を [(記号, 位置), ...] で返す。文字列・コメントの中は数えない。"""
-    st, quote, i = [], None, 0
-    while i < pos:
-        c = text[i]
-        if quote:
-            if c == "\\":
-                i += 2
-                continue
-            if c == quote:
-                quote = None
-        elif c in "\"'`":
-            quote = c
-        elif c == "/" and text[i + 1:i + 2] == "/":
-            j = text.find("\n", i)
-            i = pos if j < 0 else j
-            continue
-        elif c == "/" and text[i + 1:i + 2] == "*":
-            j = text.find("*/", i + 2)
-            i = pos if j < 0 else j + 2
-            continue
-        elif c in "({":
-            st.append((c, i))
-        elif c in ")}" and st:
-            st.pop()
-        i += 1
-    return st
-
-
-def _top_q(s):
-    """s の深さ0の三項の `?` の位置(?. と ?? は除く)。無ければ -1。"""
-    depth, quote = 0, None
-    for i, c in enumerate(s):
-        if quote:
-            if c == quote:
-                quote = None
-        elif c in "\"'`":
-            quote = c
-        elif c in "([{":
-            depth += 1
-        elif c in ")]}":
-            depth -= 1
-        elif c == "?" and depth == 0 and s[i + 1:i + 2] not in (".", "?") and s[i - 1:i] != "?":
-            return i
-    return -1
-
 
 _COMP_DEF = re.compile(r"\b(?:function\s+([A-Z]\w*)\s*\(|const\s+([A-Z]\w*)\s*=\s*(?:async\s*)?\()")
 _MAP_PRE = re.compile(r"([\w$.]+)\.map$")
@@ -984,7 +529,7 @@ def jsx_elements(sources):
     for p in sources:
         if Path(p).suffix not in (".tsx", ".jsx"):
             continue
-        text = Path(p).read_text(encoding="utf-8")
+        text = read_src_text(p)
         for m in _JSX_OPEN.finditer(text):
             tag, e = m.group(1), _tag_end(text, m.start())
             attrs = text[m.end():e]
@@ -1047,7 +592,7 @@ def ui_strings(sources):
     for p in sources:
         if Path(p).suffix not in (".tsx", ".jsx"):
             continue
-        text = Path(p).read_text(encoding="utf-8")
+        text = read_src_text(p)
         for m in _UI_JSX_TEXT.finditer(text):
             tg = text.rfind("<", 0, m.start())
             vm = _VISIBLE_IF.search(text[max(0, tg - 200):tg]) if tg >= 0 else None
@@ -1110,7 +655,7 @@ def behaviors(sources):
     for p in sources:
         if Path(p).suffix not in (".tsx", ".jsx"):
             continue
-        text = Path(p).read_text(encoding="utf-8")
+        text = read_src_text(p)
 
         def span(s, e):
             return {"file": str(p), "line_start": text.count("\n", 0, s) + 1, "line_end": text.count("\n", 0, e) + 1}
@@ -1155,21 +700,6 @@ _ITER = r"\.(?:map|filter|forEach|find|reduce|some|every)\("
 _SPEC_COL = re.compile(r"\b(?:kin|cnt)\s*:\s*\"(\w+)\"")
 _NEAR_TAG = re.compile(r"<([A-Za-z]\w*)")
 _FUNC_NAME = re.compile(r"\b(?:const|function)\s+(\w+)\s*(?:=|\()")
-
-
-def _scope_after_params(text, po):
-    """text[po] の `(` で始まる仮引数の直後の本体(`=> {…}`・`=> 式`・`{…}`)の範囲 (s, e) を返す。無ければ None。"""
-    pe = _end(text, po)
-    sm = re.match(r"\s*(?::\s*[\w<>\[\]|, ]+?)?\s*(=>|\{)\s*", text[pe + 1:pe + 200])
-    if not sm:
-        return None
-    if sm.group(1) == "{":
-        s = pe + 1 + sm.end(1) - 1
-        return s, _end(text, s)
-    s = pe + 1 + sm.end()
-    e = _expr_end(text, s)
-    semi = text.find(";", s)
-    return s, (min(e, semi) if semi >= 0 else e)
 
 
 def _element_scopes(text, base, types, typed_root):
@@ -1233,7 +763,7 @@ def field_usage(sources):
     for p in sources:
         if Path(p).suffix not in (".tsx", ".jsx"):
             continue
-        text = Path(p).read_text(encoding="utf-8")
+        text = read_src_text(p)
         states = _ROWS_STATE.findall(text)
         if not states:
             continue
@@ -1699,7 +1229,7 @@ def derived_arrays(sources):
     for p in sources:
         if Path(p).suffix not in (".tsx", ".jsx"):
             continue
-        text = Path(p).read_text(encoding="utf-8")
+        text = read_src_text(p)
         for m in _DERIVED_ARR.finditer(text):
             arg = text[m.end():_end(text, m.end() - 1)]
             lp = _LAMBDA_PARAM.match(arg)
@@ -1774,7 +1304,7 @@ def logic_candidates(sources):
     for p in sources:
         if Path(p).suffix not in (".tsx", ".jsx"):
             continue
-        text = Path(p).read_text(encoding="utf-8")
+        text = read_src_text(p)
         for m in _TOP_FN.finditer(text):
             name = m.group(1) or m.group(2)
             if m.group(1):
@@ -1885,7 +1415,7 @@ def count_displays(sources):
     for p in sources:
         if Path(p).suffix not in (".tsx", ".jsx"):
             continue
-        text = Path(p).read_text(encoding="utf-8")
+        text = read_src_text(p)
         offset = 0
         for ln, line in enumerate(text.split("\n"), 1):
             for m in COUNT_SHOWN.finditer(line):

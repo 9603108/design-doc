@@ -24,6 +24,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # G17: python3 -I でも同じフォルダの import を通す
 import _vs_common
+from _srctext import read_src_text  # WHY: ソースの行を UTF-8 → cp932 の順で読むため
 
 ORDER = 20
 
@@ -32,7 +33,7 @@ def _lines(path, cache):
     """ソースの行の list(読めなければ None)。同じファイルは1度だけ読む。"""
     if path not in cache:
         try:
-            cache[path] = Path(path).read_text(encoding="utf-8").split("\n")
+            cache[path] = read_src_text(path).split("\n")
         except (OSError, UnicodeDecodeError):
             cache[path] = None
     return cache[path]

@@ -29,6 +29,7 @@ import tempfile
 from pathlib import Path
 
 from _srctext import read_src_text  # WHY: 旧ソースが cp932 のとき UTF-8 だけだと読めないため、UTF-8 → cp932 の順で読む(_srctext.py)
+from verify_intermediate import _resolve_src_file  # WHY: 出典の file の解決規則は verify_intermediate の1か所に置く(ここに同じ規則を書かない)
 
 # TSX の文字列: 引用符の文字列 / テンプレート(${…} は定数部だけ残す) / JSX の文言(タグの間の字面)
 _QUOTED = re.compile(r'"((?:[^"\\\n]|\\.)*)"|\'((?:[^\'\\\n]|\\.)*)\'')
@@ -194,8 +195,12 @@ def _pat_hit(text, strings):
 def _src_body(src):
     """出典(file・line_start・line_end。1 始まり)の範囲の本文。読めなければ None。"""
     try:
-        lines = Path(src["file"]).read_text(encoding="utf-8").splitlines()
+        lines = read_src_text(Path(src["file"])).splitlines()
         return "\n".join(lines[src["line_start"] - 1:src["line_end"]])
+    except UnicodeDecodeError as e:
+        # WHY: UTF-8 と cp932 の両方で読めない出典を黙って飛ばすと、その文言が『無い』扱いになるため、飛ばした事を標準エラーに残す(collect_source_strings と同じ扱い)
+        print(f"[WARN] 読めないソース: {src['file']}: {e}", file=sys.stderr)
+        return None
     except (OSError, KeyError, TypeError, ValueError):
         return None
 
@@ -355,9 +360,9 @@ def source_files(feat):
                 for v in n:
                     yield from walk(v)
         files += list(walk(json.loads(jp.read_text(encoding="utf-8"))))
-    # WHY: 相対の出典は project_root 基準で解決する(verify_intermediate の _resolve_src_file と同じ規則。案件ごとに絶対と相対が混ざるため)
+    # WHY: 相対・名前だけの出典は project_root 基準で実在するパスに解決する(規則は _resolve_src_file の1か所。解決できなければ従来どおり project_root 基準のまま)
     root = load_screen_config(feat).get("project_root") or "."
-    files = [p if p.is_absolute() else Path(root) / p for p in files]
+    files = [p if p.is_absolute() else (_resolve_src_file(str(p), root) or Path(root) / p) for p in files]
     files += [q for p in list(files) if p.suffix == ".py" and p.parent.is_dir() for q in p.parent.glob("*.py")]
     return list(dict.fromkeys(files))
 

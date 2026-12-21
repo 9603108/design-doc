@@ -250,14 +250,31 @@ def diagram_commands(feat):
     return diagram_steps(feat, p.stdout.split())
 
 
+def _cairosvg_ok():
+    # WHY: svg_to_png.py と同じく import を試す(venv 側にだけ cairosvg が入る機があるので ~/.venvs/design-doc も見る)。
+    # 接続: diagram_steps から呼ぶ。cairosvg が無い機では PNG 段を飛ばし、after を止めないため。
+    venv = os.path.expanduser("~/.venvs/design-doc/bin/python")
+    for py in (sys.executable, venv):
+        if os.path.exists(py) and subprocess.run([py, "-c", "import cairosvg"], capture_output=True).returncode == 0:
+            return True
+    return False
+
+
 def diagram_steps(feat, ids):
     # WHY: SKILL.md Phase 5 の2つのループと同じ形。build は ipo_flowchart 以外(IPO は AFTER の build_ipo_flowchart_svg)、
     # extract_svg / svg_to_png は ipo_flowchart を含む全 id を target/diagrams/{feat}_{id}.html/.svg/.png で回す。
     cmds = [f"python3 target/scripts/build_generic_diagram_svg.py {feat} {did}" for did in ids if did != "ipo_flowchart"]
+    png_ok = _cairosvg_ok()
     for did in ids:
         base = f"target/diagrams/{feat}_{did}"
         cmds.append(f"python3 target/scripts/extract_svg.py {base}.html {base}.svg")
-        cmds.append(f"python3 target/scripts/svg_to_png.py {base}.svg {base}.png 1400")
+        if png_ok:
+            cmds.append(f"python3 target/scripts/svg_to_png.py {base}.svg {base}.png 1400")
+    if not png_ok:
+        # WHY: cairosvg が無い機は PNG を作れず構成図は代替になる(SKILL.md の環境チェックの仕様)。警告は steps に入れず、その場で標準エラーへ出して続行する。
+        # 理由: check_step_args は各段に .py/.js の語を要求するため、警告文を steps に入れると落ちる(StopIteration)。
+        # 接続: 呼出元 = diagram_commands(run_after から呼ばれる)と check_step_args。
+        print("[WARN] cairosvg が無いので構成図の PNG を作らない（代替になる）", file=sys.stderr)
     return cmds
 
 
@@ -268,7 +285,13 @@ def run_after(feat):
             steps += diagram_commands(feat)
         else:
             steps.append(tmpl.replace("{feat}", feat))
+    # WHY: React の下書き(target/intermediate/{feat}_react_draft.json)が無い画面では、apply_react_draft の2段は対象が無いので飛ばす。
+    # 下書きがある画面は全段を流す。呼出元: 同じ関数の後段の流し。
+    react_draft = os.path.join(SKILL, "target", "intermediate", f"{feat}_react_draft.json")
     for i, cmd in enumerate(steps, 1):
+        if "apply_react_draft.py" in cmd and not os.path.exists(react_draft):
+            print(f"スキップ（React の下書きが無い）: {cmd[:80]}", file=sys.stderr)
+            continue
         print(f"[{i}/{len(steps)}] {cmd[:80]}", file=sys.stderr)
         p = subprocess.run(cmd, shell=True, cwd=SKILL, capture_output=True, text=True, env=_run_env(feat))
         out = p.stdout + p.stderr

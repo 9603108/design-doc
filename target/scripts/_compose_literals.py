@@ -15,6 +15,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from _srctext import read_src_text  # WHY: ソースの日付の字面を UTF-8 → cp932 の順で読むため
 
 ORDER = 200  # WHY: 他の _compose_*.py が文字列を書き終えた後に走らせる。後から入った日付も揃えるため。
 
@@ -66,7 +67,7 @@ def _forms(files):
     forms = {}
     for f in files:
         try:
-            text = Path(f).read_text(encoding="utf-8")
+            text = read_src_text(f)
         except (OSError, UnicodeDecodeError):
             continue
         for m in _DATE.finditer(text):

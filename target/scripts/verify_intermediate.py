@@ -35,6 +35,7 @@ from _config_loader import (
     load_project_config,
     load_screen_config,
 )
+from _srctext import read_src_text  # 案件のソースを UTF-8 → cp932 の順で読む(_srctext.py)。WHY: 旧ソースの非 UTF-8 でも落とさない
 
 # v55.2: 期待する憲法バージョン
 # 16_docx出力ハンドオフ.md §20 「バージョン管理規約」適用範囲 #4 に基づく定数表記
@@ -1459,7 +1460,8 @@ def check_src(merged: dict, sc: dict) -> list:
         for s in r.get("src") or []:
             if not isinstance(s, dict):
                 continue
-            p = Path(s["file"]).resolve() if s.get("file") else None
+            p = _resolve_src_file(str(s["file"]), sc.get("project_root") or ".") if s.get("file") else None
+            p = p.resolve() if p else None
             if p is None or not (p in allowed_files or p.parent in allowed_dirs):
                 issues.append(("ERROR", f"[出典] {name}: src.file が対象のソースに無い: {s.get('file')}"))
                 continue
@@ -1468,7 +1470,7 @@ def check_src(merged: dict, sc: dict) -> list:
                 issues.append(("ERROR", f"[出典] {name}: line_start {ls} が line_end {le} より大きい"))
             if isinstance(le, int) and p not in line_counts:
                 try:
-                    line_counts[p] = len(p.read_text(encoding="utf-8", errors="replace").splitlines())
+                    line_counts[p] = len(read_src_text(p).splitlines())
                 except OSError:
                     line_counts[p] = None
             if isinstance(le, int) and line_counts.get(p) is not None and le > line_counts[p]:
@@ -1562,12 +1564,15 @@ def check_initialization_items(merged: dict, drafts: list = None) -> list:
 
 
 def _resolve_src_file(file: str, project_root: str):
-    """src.file の実在するパスを返す。絶対パスはそのまま、相対パスは project_root 基準も見る。無ければ None。
-    WHY: 出典の file は案件ごとに絶対パスと project_root 基準の相対が混ざるため、両方を見る。"""
+    """src.file の実在するパスを返す。絶対パスはそのまま、相対パスは project_root 基準も見る。
+    それでも無ければ project_root 以下を同じ名前で探し、1件に決まるときだけ返す(0件・2件以上は None)。
+    WHY: 出典の file は案件ごとに絶対パス・project_root 基準の相対・フォルダを含まない名前が混ざるため、順に見る。
+    呼出元: verify_intermediate の検査・verify_vs_source.source_files(規則をここ1か所に置く)。"""
     for cand in (Path(file), Path(project_root or ".") / file):
         if cand.is_file():
             return cand
-    return None
+    hits = [p for p in Path(project_root or ".").rglob(Path(file).name) if p.is_file()]
+    return hits[0] if len(hits) == 1 else None
 
 
 def _tsx_src_of(item: dict) -> list:
@@ -2290,7 +2295,7 @@ def main():
     idents = set()
     for s in srcs:
         try:
-            idents |= set(re.findall(r"[A-Za-z0-9_]+", prose.sub(" ", Path(s).read_text(encoding="utf-8"))))
+            idents |= set(re.findall(r"[A-Za-z0-9_]+", prose.sub(" ", read_src_text(s))))
         except OSError:
             pass
     verify_overrides["source_identifiers"] = sorted(idents)

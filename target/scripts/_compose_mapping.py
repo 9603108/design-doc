@@ -25,6 +25,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # G17: python3 -I でも同じフォルダの import を通す
+from _srctext import read_src_text  # 旧ソースの文字コードを UTF-8 → cp932 の順で読む(_srctext.py)
 
 ORDER = 120
 
@@ -143,7 +144,7 @@ def _is_literal_item(it):
         if Path(r["file"]).suffix not in (".tsx", ".jsx"):
             continue
         try:
-            lines = Path(r["file"]).read_text(encoding="utf-8").split("\n")
+            lines = read_src_text(r["file"]).split("\n")
         except (OSError, UnicodeDecodeError):
             continue
         # fallback-ok: 終了行が無い src は開始行だけの1行とみなす(行範囲は src が常に持つ想定)
@@ -421,7 +422,7 @@ def _call_action(drafts, event, call):
             for c in ep.get("calls") or []:
                 for s in (c.get("src") if isinstance(c, dict) else None) or []:
                     try:
-                        lines = Path(s["file"]).read_text(encoding="utf-8").splitlines()
+                        lines = read_src_text(s["file"]).splitlines()
                     except (OSError, KeyError):
                         continue
                     window = "\n".join(lines[max(0, int(s["line_start"]) - 4):int(s.get("line_end") or s["line_start"])])

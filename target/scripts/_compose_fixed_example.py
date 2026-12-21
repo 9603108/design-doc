@@ -26,6 +26,7 @@ import re
 import sys
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))  # G17: python3 -I でも同じフォルダの import を通す
 from pathlib import Path
+from _srctext import read_src_text  # 旧ソースの文字コードを UTF-8 → cp932 の順で読む(_srctext.py)
 
 ORDER = 60
 
@@ -168,7 +169,7 @@ def literal_screen_text(file, line_start, line_end):
     """TSX の行範囲が描く画面の文字列。文字列リテラルだけで決まるとき(決まらない式・文の途中の切れ目・強調要素の曖昧が無いとき)だけ返す。
     それ以外・読めないファイル・空は None。呼出元: fill(example)・merge_partials._src_fact(初期値。両方が同じ字面になる)。"""
     try:
-        got = screen_text(Path(file).read_text(encoding="utf-8"), int(line_start), int(line_end))
+        got = screen_text(read_src_text(file), int(line_start), int(line_end))
     except (OSError, UnicodeDecodeError):
         return None
     if got is None or got[1] or not got[0]:
@@ -312,7 +313,7 @@ def fill(out, log):
             continue
         f = str(s["file"])
         if f not in cache:
-            cache[f] = Path(f).read_text(encoding="utf-8")
+            cache[f] = read_src_text(f)
         got = screen_text(cache[f], int(s["line_start"]), int(s.get("line_end") or s["line_start"]))  # fallback-ok: 終了行が無い src は開始行だけの1行
         if got is None:
             continue

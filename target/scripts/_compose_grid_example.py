@@ -14,6 +14,7 @@ import re
 import sys
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))  # G17: python3 -I でも同じフォルダの import を通す
 from pathlib import Path
+from _srctext import read_src_text  # 旧ソースの文字コードを UTF-8 → cp932 の順で読む(_srctext.py)
 
 ORDER = 140
 
@@ -36,7 +37,7 @@ def _src_text(item):
         if not isinstance(s, dict) or not s.get("file") or s.get("line_start") is None:
             continue
         try:
-            lines = Path(s["file"]).read_text(encoding="utf-8").split("\n")
+            lines = read_src_text(s["file"]).split("\n")
         except OSError:
             continue
         lo, hi = int(s["line_start"]), int(s.get("line_end") or s["line_start"])

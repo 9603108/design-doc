@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 
 from _react_facts import _end, _tag_end, _open_stack, _top_q, _scope_after_params
+from _srctext import read_src_text  # WHY: TSX の案件のソースを UTF-8 → cp932 の順で読むため
 
 # WHY: 関数の定義(function f( / const f = ( )。引数の ( の位置を返すので、_scope_after_params で本体を取る
 _DEF = re.compile(r"\b(?:function\s+(\w+)\s*\(|const\s+(\w+)\s*=\s*(?:async\s*)?\()")
@@ -195,7 +196,7 @@ def chain_for_lines(file, line_start, line_end):
     戻り値: {"found": bool, "visible_chain": [...], "disabled_chain": [...] | None}
     found=False は、JSX の外で、配列の使用箇所も無いこと。呼出側は推測しない。
     """
-    text = Path(file).read_text(encoding="utf-8")
+    text = read_src_text(file)
     start, end = _offsets(text, line_start, line_end)
     m = re.search(r"<", text[start:end])
     if m:
@@ -219,7 +220,7 @@ def _enclosing_open_line(file, start):
 
     WHY(round11 U1): merge_partials から移した。項目の結びと検査(verify_intermediate)が同じ規則で引けるように1か所に置く。
     """
-    lines = Path(file).read_text(encoding="utf-8").split("\n")
+    lines = read_src_text(file).split("\n")
     for n in range(start - 1, 0, -1):
         if re.match(r"\s*<[A-Za-z]", lines[n - 1]):
             return n
@@ -252,7 +253,7 @@ def text_of_lines(file, line_start, line_end, eval_expr=None):
     `{式}` は eval_expr(式) が文字列を返せばその値、None なら `{式}` のまま。`{" "}` は空白。
     WHY: 初期値は JSX の文言(ラベル・ボタン名)を画面どおりに取るため。式は評価器に任せ、評価できない分は残す。
     """
-    text = Path(file).read_text(encoding="utf-8")
+    text = read_src_text(file)
     start, end = _offsets(text, line_start, line_end)
     m = re.search(r"<", text[start:end])
     if not m:

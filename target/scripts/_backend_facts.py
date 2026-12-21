@@ -30,6 +30,7 @@ import io
 import re
 import tokenize
 from pathlib import Path
+from _srctext import read_src_text  # WHY: 案件のソースを UTF-8 → cp932 の順で読むため(旧ソースの cp932 を落とさない)
 
 # 集計の関数名。count(*) のような引数も括弧の中をそのまま arg に入れる
 _AGG = re.compile(r"\b(SUM|COUNT|MIN|MAX|AVG|array_agg|string_agg)\s*\(", re.IGNORECASE)
@@ -192,7 +193,7 @@ def response_fields(ts_paths):
     texts, ifaces = {}, {}
     for p in ts_paths:
         try:
-            raw = Path(p).read_text(encoding="utf-8")
+            raw = read_src_text(p)
         except OSError:
             continue
         t = re.sub(r"/\*.*?\*/|//[^\n]*", lambda m: re.sub(r"[^\n]", " ", m.group()), raw, flags=re.S)
@@ -248,7 +249,7 @@ def response_key_paths(ts_paths):
     texts, types = [], {}
     for p in ts_paths:
         try:
-            raw = Path(p).read_text(encoding="utf-8")
+            raw = read_src_text(p)
         except OSError:
             continue
         t = re.sub(r"/\*.*?\*/|//[^\n]*", lambda m: re.sub(r"[^\n]", " ", m.group()), raw, flags=re.S)
@@ -392,7 +393,7 @@ def docstring_terms(mods):
         texts += [ast.get_docstring(f) or "" for f in mod.funcs.values()]
         texts += [v for v in mod.consts.values() if isinstance(v, str)]
         try:
-            src = Path(mod.path).read_text(encoding="utf-8")
+            src = read_src_text(mod.path)
         except (OSError, UnicodeDecodeError):
             src = ""
         texts += [tok.string.lstrip("#") for tok in tokenize.generate_tokens(io.StringIO(src).readline) if tok.type == tokenize.COMMENT]
