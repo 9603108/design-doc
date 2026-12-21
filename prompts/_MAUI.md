@@ -14,6 +14,7 @@ SKILL.md の MAUI の入口から生成し、画面別の `intermediate/unresolv
 
 ## 1. MAUI 画面の読み方
 
+- 3.1 の配置図の入力欄・選択欄の中の薄い文字は、XAML の `Placeholder` か初期表示の文字(固定の `Text`、`Title`)があるときだけ出し、無ければ空の枠にする(ラベルと同じ名前を二重に出さない)。ラベルの無い単独の欄だけ、項目名を出して見分けに使う
 - 画面の部品は XAML の `x:Name` と行番号を根拠に照合する。文書に使う項目名は、画面の表示文言または承認済みの業務語彙から選ぶ。
 - 画面の操作は XAML のイベント(`Clicked`・`Tapped` など)と、そこから呼ばれる ViewModel のメソッドの組で読む
 - 動作の語は次の7つだけ使う: タップ・Enter 押下・スキャン・F キー押下・スワイプ(上)・スワイプ(下)・行タップ。ソースにある操作の種類をそのまま選ぶ
@@ -35,6 +36,8 @@ SKILL.md の MAUI の入口から生成し、画面別の `intermediate/unresolv
   - `request_params` は要求ファイルの項目を、カンマ区切りで並べる。項目の名前はソースの定義どおりに書く
   - `response_items` は応答ファイルの列を書く。列の並びは `_共通.md` の `response_items` の決まり(`key` を1キー1行)に従う
 - 結果の送信(接頭 `Up_`)は、`api_spec` の2行目として別の行にする。1行目の組とは混ぜない
+  - 結果の送信(`UploadOnlyAsync`)は応答ファイルを受け取らない(契約: `IFtpService` の `UploadOnlyAsync` は sCallType "UP" = send a result file, nothing to download)。応答項目は空欄にせず、応答なしを `response_spec.none_reason`(「応答なし(送信のみ)」)に書く。docx の 5.2 に「応答: 応答なし(送信のみ)」と出し、検査(verify_intermediate)はその明記がある送信を警告にしない
+  - 送るファイルの中身は抽出器(`extract_maui_draft.py` の `upload_files`)が機械で読む。先頭行 = `PdaUploadFile.BuildLines` の第1引数 `PdaProtocol.MessageType.○○` のコード、明細行 = 第2引数の PDAFnnModel の `ToUploadString` の `sb.Append` の並び。項目名は案件設定の `maui_approved_names`、無ければモデルのプロパティの行末コメントの日本語。どちらも無い項目は「名称の記載なし」とし、確認項目にはしない(名前が必要なら案件設定の `maui_approved_names` に登録する)。読めない送信は要求項目を空にし、検査の警告(request_spec.params が空)で気づける
 - `db_operations` は、要求の書込みと応答の取得の2つに分けて書く
   - 要求の書込み: 要求ファイルに書く内容を生成する SQL や処理を、`db_op_<action>` の行にする
   - 応答の取得: 応答ファイルの列を取り出す SQL や処理を、別の `db_op_<action>` の行にする

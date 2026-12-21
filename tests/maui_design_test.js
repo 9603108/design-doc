@@ -90,7 +90,28 @@ try {
         assert.ok(fs.statSync(docx).size > 0, feature);
         const mergedDocument = json(generatedFile(output, feature, 'intermediate', feature + '.json'));
         issueCounts.push(mergedDocument.maui_review.pending.length);
-        resultUploads += mergedDocument.backend_processes.filter(row => row.file_exchange.upload_only).length;
+        const uploads = mergedDocument.backend_processes.filter(row => row.file_exchange.upload_only);
+        resultUploads += uploads.length;
+        // 結果ファイルの送信は応答ファイルが無い。応答なしを明記し(警告にしない)、先頭行の種類コードと明細行の項目を要求項目に載せる
+        for (const row of uploads) {
+            assert.equal(row.response_spec.none_reason, '応答なし(送信のみ)', feature);
+            assert.equal(row.request_spec.params[0].name, '業務の種類コード', feature);
+            assert.ok(row.request_spec.params.length >= 5, feature);
+            assert.doesNotMatch(log, /\[WARN\] backend_processes\[BE\d+\] 結果ファイルの送信/, feature);
+            assert.match(xmlPart(docx), /応答: 応答なし\(送信のみ\)/, feature);
+        }
+        // 3.1 の配置図: 欄の中の薄い文字が、同じエリアのラベルと同じ名前にならない(二重に出ない)
+        const mock = json(generatedFile(output, feature, 'intermediate', feature + '_screen_config.json')).diagrams.screen_structure.spec;
+        const leaves = node => !node ? [] : node.k === 'v' ? node.c.flatMap(leaves)
+            : node.k === 'h' ? node.c.flatMap(cell => leaves(cell.e))
+                : (node.k === 'card' || node.k === 'repeat') ? leaves(node.c) : [node];
+        for (const area of mock.areas) {
+            const cells = leaves(area.tree);
+            const labels = new Set(cells.filter(node => node.k === 'label' && !node.bound).map(node => node.text));
+            for (const node of cells.filter(node => node.k === 'input' || node.k === 'select')) {
+                assert.ok(!labels.has(node.text), feature + ' ' + node.text);
+            }
+        }
     }
     console.log('設計書の未確定項目: ' + issueCounts.reduce((sum, count) => sum + count, 0) + ' 件');
     console.log('結果ファイルの送信: ' + resultUploads + ' 件');
@@ -142,6 +163,17 @@ try {
     run('python3', [path.join(scripts, 'verify_maui_design.py'), invalidS1, page], 1);
 
     const pythonEnv = { ...process.env, PYTHONDONTWRITEBYTECODE: '1' };
+    // 欄の中の薄い文字: ラベルの右の欄は空、Placeholderは残す、ラベルの無い単独の欄だけ項目名を出す
+    run('python3', ['-c', [
+        'import sys; sys.path.insert(0, "target/scripts")',
+        'from _maui_mock_layout import _fill_hints',
+        'leaf = lambda k, text, **f: {"k": k, "key": ["", ""], "text": text, **f}',
+        'tree = {"k": "v", "c": [leaf("label", "検品担当", bound=False), leaf("input", "", hint="検品担当"),',
+        '    leaf("button", "OK"), leaf("input", "", hint="単独"), leaf("input", "yyyy/MM/dd", hint="日")]}',
+        '_fill_hints(tree)',
+        'assert [c["text"] for c in tree["c"]] == ["検品担当", "", "OK", "単独", "yyyy/MM/dd"], tree',
+        'assert all("hint" not in c for c in tree["c"])',
+    ].join('\n')], 0, pythonEnv);
     run('python3', [path.join(scripts, 'extract_react_draft.py'), '--selftest'], 0, pythonEnv);
     run('python3', [path.join(scripts, 'verify_intermediate.py'), '--selftest'], 0, pythonEnv);
     run('python3', [path.join(scripts, 'merge_partials.py'), '--selftest'], 0, pythonEnv);

@@ -782,7 +782,8 @@ def _mk_draw(el, x, y, w, out):
         readonly = k == "input" and el.get("ro")
         out.append(_mk_box(x, y, w, _MOCK_INPUT_H, COLOR["backend_fill"] if readonly else COLOR["node_fill"], COLOR["muted"]))
         room = w - (38 if k == "select" else 20)
-        out.append(_mk_text(x + 10, y + 18, _mk_clip(text, 12, room), 12, _MOCK_FAINT))
+        if text:
+            out.append(_mk_text(x + 10, y + 18, _mk_clip(text, 12, room), 12, _MOCK_FAINT))
         if k == "select":
             out.append(_mk_text(x + w - 16, y + 18, "▼", 10, COLOR["muted"], "middle"))
         return _MOCK_INPUT_H

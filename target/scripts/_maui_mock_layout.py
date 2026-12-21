@@ -117,10 +117,12 @@ def _conv(node, key, ctx):
             slots.append([f"F{number}", caption])
         return _leaf("keys", key, slots=slots)
     if kind in ("AppEntry", "Entry", "Editor", "SearchBar"):
-        text = "日付" if data_type == "date" else (literal(attrs.get("Placeholder")) or name or "入力欄")
-        return _leaf("input", key, text=text, ro=attrs.get("IsReadOnly", "").lower() == "true")
+        # WHY: 欄の中の薄い文字は、XAML の Placeholder か初期表示の文字(固定の Text)があるときだけ出す。
+        #      項目名(hint)は、ラベルの無い欄の見分けにだけ _fill_hints が使う(ラベルと同じ名前が二重に出ないように)。
+        text = "日付" if data_type == "date" else (literal(attrs.get("Placeholder")) or literal(attrs.get("Text")))
+        return _leaf("input", key, text=text, hint=name, ro=attrs.get("IsReadOnly", "").lower() == "true")
     if kind in ("Picker", "AppDropDown"):
-        return _leaf("select", key, text=name or literal(attrs.get("Title")))
+        return _leaf("select", key, text=literal(attrs.get("Title")), hint=name)
     if kind == "DatePicker":
         return _leaf("date", key, text="日付")
     if kind in ("Switch", "CheckBox"):
@@ -221,16 +223,23 @@ def _walk(element):
         yield from _walk(child)
 
 
-def _fill_select_names(element):
-    """名前の無い選択欄に、直前の固定ラベル(見出し)の文言を薄い文字として入れる。"""
-    if not element:
-        return
-    seq = _children(element)
-    for index, child in enumerate(seq):
-        if child and child["k"] == "select" and not child["text"]:
-            before = seq[index - 1] if index else None
-            child["text"] = before["text"].split("\n")[0] if before and before["k"] == "label" and not before["bound"] else "選択"
-        _fill_select_names(child)
+def _fill_hints(tree):
+    """入力欄・選択欄の薄い文字を決める。Placeholder や初期表示の文字があればそれを使い、無ければ空の枠にする。
+
+    WHY: 項目名を薄い文字にすると、左のラベルと同じ名前が二重に出る。欄の前に固定のラベルがあるとき(ラベルの右に欄が並ぶ行、
+    欄が続く行、見出しのラベルの下の欄の行)は、欄はラベルで見分けがつくので空にする。ラベルと欄の間にボタン・表示値のラベルなど
+    を挟むと続きではなくなる。ラベルの無い単独の欄だけ、項目名(名前が無ければ欄の種類の語)を出して見分けに使う。
+    呼出元: mock_layout()。hint は配置の木に残さない。
+    """
+    captioned = False
+    for leaf in _walk(tree):
+        kind = leaf["k"]
+        if kind in ("input", "select"):
+            hint = leaf.pop("hint", "")
+            if not leaf["text"] and not captioned:
+                leaf["text"] = hint or ("選択" if kind == "select" else "入力欄")
+        elif kind != "date":
+            captioned = kind == "label" and not leaf["bound"]
 
 
 def _prune(element, key):
@@ -284,7 +293,7 @@ def mock_layout(page, layout, area_of_key):
             last = tuple(leaf["key"])
         elif last:
             leaf["key"] = list(last)
-    _fill_select_names(tree)
+    _fill_hints(tree)
     key_of_area = {area_no: key for key, area_no in area_of_key.items()}
     areas = []
     for area in layout["areas"]:
@@ -302,6 +311,7 @@ def mock_layout(page, layout, area_of_key):
         else:
             title = OVERLAY_OTHER_TITLE
             inner = _collapse([_conv(c, None, sub) for c in node["children"]])
+        _fill_hints(inner)
         overlays.append({"title": title, "tree": _strip(inner) if inner else {"k": "label", "text": "(待ち表示)", "bound": True}})
     return {"areas": areas, "overlays": overlays}
 

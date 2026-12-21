@@ -2325,6 +2325,9 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
         blocks.push(buildTable(['応答列', '論理名'],
           response.map(item => [item.key, item.name]), [8, 8]));
       }
+      // 応答ファイルを受け取らない処理(結果ファイルの送信など)は、応答なしを本文に明記する(空欄にしない)
+      const noResponse = (bp.response_spec || {}).none_reason;
+      if (!response.length && noResponse) blocks.push(p(`応答: ${noResponse}`));
       if (bp.response_destinations && bp.response_destinations.length) {
         blocks.push(buildTable(['応答列', '表示先', '根拠'],
           bp.response_destinations.map(item => [item.key, item.destination, mauiSourceNote(item.src)]), [3, 6, 7]));

@@ -567,7 +567,7 @@ backend_processes[].response_to_screen_mapping[].screen_item_name 等で画面�
 | `processing[].db_op_detail` | △ | kind=`db_operation` のとき。SQL詳細（v17 db_operations と同形式） |
 | `processing[].cache_op` | △ | kind=`cache_op` のとき。`{operation, key_pattern, ttl_sec?, purpose}` |
 | `processing[].db_op_detail.sub_no` | △ | §5.2 BEX 内【②DB問合せ】の章内サブ番号。`processing[]` 内の db_operation 出現順に `②-1`, `②-2`, `②-3` を自動採番。`response_spec.items[].source.source_ref` から `②-X 〜データセット` 形式で参照される |
-| `response_spec` | ◯ | `{pattern, schema, items[]}`（`response_to_screen_mapping[]` は `front_processes[].steps[]` に移動済、詳細はチェンジログ v49 参照） |
+| `response_spec` | ◯ | `{pattern, schema, items[], none_reason}`（`response_to_screen_mapping[]` は `front_processes[].steps[]` に移動済、詳細はチェンジログ v49 参照）。`none_reason` は応答が無いと判断できる処理のときだけ書く「応答なし(送信のみ)」などの語。書くと `items` が空でも verify_intermediate は警告にしない。MAUI の結果ファイルの送信(UploadOnlyAsync)が書く |
 | `response_spec.items[].source` | ◯ | `{type, source_ref, source_column}`。type は `request`（リクエスト透過）/ `db`（DB SELECT 直結）/ `calculated`（DB + バック計算）/ `merged`（複数 SELECT 統合）/ `const`（固定値）。source_ref は `②-X データセット名`、source_column は `テーブル.列名` |
 | `response_spec.items[].transform_backend` | ◯ | バック側 Python での加工内容を業務語彙で記述（例: `"date → 'YYYY/MM/DD' 書式変換"`, `"数量 × 単価 × 税率 ÷ 100（小数切り捨て）"`, `"パターン単位で辞書化、商品配列にネスト"`）。「そのまま」「DB の生値をそのまま」も明示する（不可視の加工がないことを示す） |
 | `error_patterns[]` | ◯ | エラー応答パターン一覧。`message_id` は任意(メッセージ番号の無い 401・403・404・409 は付けない。無い行は `status_code`(整数)と `condition`(非空)が必須)、`display` も任意(画面に出す文)。各要素の `error_code`（v55 で新設、文字列）は api_spec 由来で、合成が入れる（上の api_spec 節を参照）。Phase 4 の `migrate_v17_to_v18.py` が、同じ action の `api_spec[].error_patterns` をそのまま写す（無ければ空配列）。空だと verify_intermediate.py が ERROR |

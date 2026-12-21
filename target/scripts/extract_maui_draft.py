@@ -238,7 +238,8 @@ FOR_RE = re.compile(r"\bfor\s*\(")
 FOR_HEAD_RE = re.compile(r"int\s+(\w+)\s*=\s*0\s*;\s*\1\s*<\s*(\w+)\s*;\s*\1\s*\+\+")
 APPEND_RE = re.compile(r"\bsb\s*\.\s*Append\s*\(")
 CHAIN_RE = re.compile(r"\s*\.\s*Append\s*\(")
-SEPARATOR_RE = re.compile(r"PdaProtocol\.\w*SeparatorChar")
+# WHY: 要求(ToSV2PDAString)の区切りは RequestSeparatorChar、結果送信(ToUploadString)の区切りは文字列の FieldSeparator。どちらも項目に数えない
+SEPARATOR_RE = re.compile(r"PdaProtocol\.\w*Separator(?:Char)?")
 TERNARY_RE = re.compile(r"\s\?\s+(.+?)\s+:\s")
 NAME_RE = re.compile(r"\w+(?:\[\d+\])?")
 
@@ -700,6 +701,101 @@ def uploads_in(unit, m):
     return out
 
 
+JAPANESE_RE = re.compile(r"[ぁ-んァ-ン一-鿿]")
+PROPERTY_RE = re.compile(r"\bpublic\s+[\w<>?\[\],\s]+?\s+(\w+)\s*\{[^}]*\}[^/]*//(.*)$")
+LIST_OF_MODEL_RE = r"(?:List|IList|IReadOnlyList|IEnumerable|ObservableCollection)<(PDAF\d+Model)>\s+"
+
+
+def japanese_label(comment):
+    """行末コメントの中で、日本語を含む最初の括弧の中身を返す(入れ子の括弧は対応を数える)。無ければ空。例: "Shipped quantity (出荷数(上段)) - ..." → "出荷数(上段)"。"""
+    for i, ch in enumerate(comment):
+        if ch != "(":
+            continue
+        depth = 0
+        for j in range(i, len(comment)):
+            depth += (comment[j] == "(") - (comment[j] == ")")
+            if depth == 0:
+                if JAPANESE_RE.search(comment[i + 1:j]):
+                    return comment[i + 1:j].strip()
+                break
+    return ""
+
+
+def property_labels(path):
+    """Models の .cs のプロパティ宣言の行末コメントにある日本語の項目名を 名前 → 日本語 で返す。呼出元: upload_files_in()。"""
+    out = {}
+    for line in read_lines(path):
+        m = PROPERTY_RE.search(line)
+        label = japanese_label(m.group(2)) if m else ""
+        if label:
+            out[m.group(1)] = label
+    return out
+
+
+def upload_files_in(unit, m):
+    """メソッド m の本体にある UploadOnlyAsync(結果ファイルの送信。応答ファイルは無い)の呼出しごとに、送るファイルの中身を返す。
+
+    WHY: 送信の行は var lines = PdaUploadFile.BuildLines(業務の種類コード, 明細行) で作る。先頭行は PdaProtocol.MessageType.○○ のコード、
+    明細行は PDAFnnModel の ToUploadString の sb.Append の並び(request_items と同じ読み方)。モデルは BuildLines の引数の PDAFnnModel か、
+    引数の変数の宣言(List<PDAFnnModel> 変数)から決める。項目名はモデルのプロパティ宣言の行末コメントの日本語。
+    読めないところは推測せず、why に理由を残して items を空にする。呼出元: upload_files()。呼出先: request_items()・project_cs()。
+    """
+    text = "\n".join(unit["lines"][m["line"] - 1:body_end(unit, m)])
+    out = []
+    for call in re.finditer(r"\bUploadOnlyAsync\s*\(\s*(\w+)", text):
+        var = call.group(1)
+        entry = {"file": unit["path"], "line": m["line"] + text.count("\n", 0, call.start()),
+                 "flow": None, "flow_label": None, "model": None, "items": [], "notes": [], "why": ""}
+        out.append(entry)
+        build = re.search(r"var\s+" + re.escape(var) + r"\s*=\s*PdaUploadFile\.BuildLines\s*\(", text)
+        close = match_bracket(text, build.end() - 1) if build else -1
+        if close < 0:
+            entry["why"] = f"送る行の変数 {var} が、同じメソッドの var {var} = PdaUploadFile.BuildLines(…); で作られていない"
+            continue
+        statement = text[build.end() - 1:close + 1]
+        d, _ = project_cs(unit["path"])
+        label = re.search(r"PdaProtocol\.MessageType\.(\w+)", statement)
+        protocol = os.path.join(d, "Services", "PdaProtocol.cs")
+        if label and os.path.isfile(protocol):
+            code = re.search(r"const\s+string\s+" + label.group(1) + r'\s*=\s*"(\d\d)"\s*;', "\n".join(read_lines(protocol)))
+            entry["flow_label"], entry["flow"] = label.group(1), code.group(1) if code else None
+        if not entry["flow"]:
+            entry["why"] = "送信ファイルの先頭行の業務の種類コード(PdaProtocol.MessageType.○○)が読めない"
+        model = re.search(r"PDAF\d+Model\b", statement)
+        cls = model.group(0) if model else None
+        for word in ([] if cls else dict.fromkeys(re.findall(r"\b[A-Za-z_]\w*\b", statement))):
+            decl = re.search(LIST_OF_MODEL_RE + re.escape(word) + r"\b", "\n".join(unit["lines"]))
+            if decl:
+                cls = decl.group(1)
+                break
+        xcs = os.path.join(d, "Models", f"{cls}.cs") if cls else ""
+        if not cls or not os.path.isfile(xcs):
+            entry["why"] = entry["why"] or "送る明細行のモデル(PDAFnnModel)が読めない"
+            continue
+        entry["model"] = cls
+        owner = load_cs_units([xcs])[0]
+        found = find_methods([owner], "ToUploadString")
+        if not found:
+            entry["why"] = entry["why"] or f"{cls} に ToUploadString が無い"
+            continue
+        unit_cs, method = found[0]
+        body = "\n".join(unit_cs["lines"][method["line"] - 1:body_end(unit_cs, method)])
+        names, entry["notes"] = request_items(body)
+        labels = property_labels(xcs)
+        for pos, name in enumerate(names, 1):
+            # 局所変数(var prefix = WarehouseNamePrefix …)は、代入式の先頭のプロパティ名で引く
+            local = re.search(r"var\s+" + re.escape(name) + r"\s*=\s*(\w+)", body)
+            entry["items"].append({"pos": pos, "field": name,
+                                   "label": labels.get(name) or (labels.get(local.group(1), "") if local else "")})
+    return out
+
+
+def upload_files(units):
+    """全 ViewModel の UploadOnlyAsync の呼出しごとに、送るファイルの中身を返す(下書きの upload_files)。呼出元: run_one()。"""
+    return [e for u in units if any("UploadOnlyAsync" in line for line in u["lines"])
+            for m in u["methods"] for e in upload_files_in(u, m)]
+
+
 def flows_of(units, handler):
     """ハンドラの本体の UploadThenDownloadAsync 呼出を返す。本体に無ければ呼出先を MAX_DEPTH 段まで広げてたどる。
 
@@ -1099,6 +1195,7 @@ def run_one(screen, srcs, out_path, *, discover=False, config=None):
         rows, unresolved = build_rows(screen, xaml_files, units)
         out = assemble(rows)
         out["unresolved"] = unresolved
+        out["upload_files"] = upload_files(units)
         out["source_files"] = srcs
         out["related_files"] = service_files(srcs)
         out["input_hashes"] = {str(path): sha256(data).hexdigest() for path, data in sorted(inputs.items())}

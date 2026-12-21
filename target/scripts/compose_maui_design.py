@@ -282,6 +282,33 @@ def layout_data(facts, review):
     return {"areas": list(areas.values()), "items": items}, initializations
 
 
+UPLOAD_NO_RESPONSE = "応答なし(送信のみ)"
+
+
+def upload_request_params(draft, sites, review):
+    """結果ファイルの送信の要求項目: 先頭行の業務の種類コードと、明細行の各項目。抽出器が読めたときだけ返す(読めないときは空)。
+
+    WHY: 送信の呼出し(sites のファイルと行)と同じ位置の抽出結果(下書きの upload_files)を、場所で照合する。
+    項目名は案件設定の maui_approved_names、無ければモデルのプロパティのコメントの日本語。どちらも無い項目は
+    名前を作らず「名称の記載なし」とする(確認項目にしない。追加の確認を増やさないため)。呼出元: exchange_rows()。
+    """
+    where = {(os.path.realpath(s["file"]), n) for s in sites for n in range(s["line_start"], s["line_end"] + 1)}
+    found = [u for u in draft.get("upload_files", []) if (os.path.realpath(u["file"]), u["line"]) in where]
+    contents = {(u["flow"], u["flow_label"], u["model"], tuple((i["field"], i["label"]) for i in u["items"])) for u in found}
+    if len(contents) != 1 or not found[0]["items"]:
+        return []
+    upload = found[0]
+    params = []
+    if upload["flow"]:
+        params.append({"name": "業務の種類コード", "location": "body", "description": f"送信ファイルの先頭行(値 {upload['flow']})",
+                       "source_expression": "PdaProtocol.MessageType." + upload["flow_label"]})
+    for item in upload["items"]:
+        params.append({"name": review.dictionary.get(item["field"]) or item["label"] or "名称の記載なし",
+                       "location": "body", "description": f"送信ファイルの明細行の第{item['pos']}項目",
+                       "source_expression": item["field"]})
+    return params
+
+
 def exchange_rows(draft, source_paths, layout, review, naming, uploads, unattached_uploads):
     api_spec, db_operations, backends = [], [], {}
     by_binding = {}
@@ -353,14 +380,18 @@ def exchange_rows(draft, source_paths, layout, review, naming, uploads, unattach
         upload = naming.get("upload", {})
         endpoint = {"method": "FTP", "path": upload.get("path", ""), "action": "result_upload"}
         name = "結果ファイルの送信"
+        req = upload_request_params(draft, sites, review)
         api_spec.append({"no": f"AP{index}", **endpoint, "name": name,
                          "description": "処理結果をファイルで送信する", "src": sites,
-                         "request_params": [], "response_items": [], "response_to_screen_mapping": []})
+                         "request_params": req, "response_items": [], "response_to_screen_mapping": []})
         db_operations.append({"id": f"DB{len(db_operations) + 1}", "operation_type": "WRITE", "dataset_name": name,
                               "src": sites, "api_endpoint": {"action": endpoint["action"], "trigger_events": list(uploads)}})
         backends[endpoint["action"]] = {"process_id": f"BE{index}", "name": name,
                                        "overview": "結果をファイル連携先へ送る", "endpoint": endpoint,
                                        "file_exchange": {**upload, "upload_only": True}, "called_by_front": [],
+                                       # WHY: 送信だけの処理(UploadOnlyAsync)は応答ファイルを受け取らない。空欄にせず、応答なしを明記する。
+                                       "request_spec": {"params": req},
+                                       "response_spec": {"items": [], "none_reason": UPLOAD_NO_RESPONSE},
                                        "processing": [{"step_no": "ST1", "kind": "external", "description": name}],
                                        "error_patterns_none_reason": "ファイル連携のため、応答に HTTP 状態コードを持たない",
                                        "src": sites}

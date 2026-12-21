@@ -766,7 +766,8 @@ def check_backend_process_substance(merged: dict) -> list:
       - error_patterns 空 → ERROR（error_patterns_none_reason に理由があれば通す）
       - name と overview が同文 → WARN
       - response_spec.items の key が括り表記（各列/等/など/…/（）/ " / "）→ ERROR
-      - response_spec.items/schema 両方空 → WARN（POST 系で何も返さない API もあるため WARN）
+      - response_spec.items/schema 両方空 → WARN（POST 系で何も返さない API もあるため WARN）。
+        応答が無いと判断できる処理は response_spec.none_reason に「応答なし(送信のみ)」などを書けば WARN にしない
 
     BUSINESS_KINDS: apply_logging_steps.py の business_kinds と整合させる。logging_call / validation /
               response_build はスケルトン用 kind なので含めない（これらだけでは「業務処理」とみなさない）。
@@ -814,7 +815,8 @@ def check_backend_process_substance(merged: dict) -> list:
                 issues.append(("ERROR", f"backend_processes[{pid}] {name}: response_spec.items の key「{key}」が括り表記（「各列」「等」「など」「…」や（）・/ で複数をまとめず、1キー1行で書く）"))
         # 5. response_spec.items/schema 両方空 — POST 系で何も返さない API もあるが WARN
         respspec = bp.get("response_spec", {}) or {}
-        if not respspec.get("items") and not respspec.get("schema"):
+        # 応答が無いと判断できる処理(結果ファイルの送信だけなど)は、response_spec.none_reason に「応答なし(送信のみ)」などを書けば警告にしない
+        if not respspec.get("items") and not respspec.get("schema") and not str(respspec.get("none_reason") or "").strip():
             issues.append(("WARN", f"backend_processes[{pid}] {name}: response_spec.items / schema が両方空（レスポンス定義なし）"))
     return issues
 
