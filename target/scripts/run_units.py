@@ -100,6 +100,13 @@ def build_prompt(units, feat, u, srcs=(), sendbacks=()):
     owns = "、".join(spec["owns"])
     inter = str(INTER)
     skill = str(SKILL)
+    # WHY: MAUI 画面(screen_config の source_files に .xaml か .cs を含む)は React・backend の下書きを作らないため、MAUI の下書き(<機能名>_maui_draft.json)を指す。
+    #      呼出元: 同じ関数の依頼文の組。screen_config が無いときは従来どおり React の下書きを指す。
+    sc = INTER / f"{feat}_screen_config.json"
+    cfg_srcs = ((json.loads(sc.read_text(encoding="utf-8")).get("source_files") or []) if sc.exists() else [])
+    is_maui = any(str(s).endswith((".xaml", ".cs")) for s in cfg_srcs)
+    draft_line = (f"- 下書き: {inter}/{feat}_maui_draft.json" if is_maui
+                  else f"- 下書き: {inter}/{feat}_react_draft.json と {inter}/{feat}_backend_draft.json")
     lines = [
         f"design-doc スキルの委譲の単位 {u}({spec['title']})を行う。機能名(FEATURE_NAME): {feat}。",
         "",
@@ -116,7 +123,7 @@ def build_prompt(units, feat, u, srcs=(), sendbacks=()):
         #      スキル直下の実在パスを絶対パスで渡す(実在は selftest で確かめる)
         f"- スキル直下の文書(手順書が名前で挙げるもの): {SKILL / '05_DB操作.md'} と {SKILL / '10_論理名変換.md'}",
         f"- 中間データの置き場: {inter}/",
-        f"- 下書き: {inter}/{feat}_react_draft.json と {inter}/{feat}_backend_draft.json",
+        draft_line,
         f"- 設定: {inter}/{feat}_screen_config.json と {inter}/{feat}_project_config.json",
     ]
     if srcs:

@@ -781,9 +781,12 @@ def assemble(screen_rows):
     """
     events, processes, ops = [], [], {}
     for r in screen_rows:
+        # WHY: 出典は同じ行の source(file・line)から作る。line が無い行は出典を空のまま残す(推測で埋めない)
+        # 呼出元: assemble() の events と event_processes の両方で使う。
+        src = [{"file": r["file"], "line_start": r["line"], "line_end": r["line"]}] if r.get("line") else []
         events.append({"event_code": r["code"], "trigger": r["trigger"], "action": r["action"], "content": "",
                        "classification": "サーバー(ファイル連携)" if r["flows"] else "端末アプリ", "ui_label": r["ui_label"],
-                       "source": {"file": r["file"], "line": r["line"], "handler": r["handler"]}, "src": []})
+                       "source": {"file": r["file"], "line": r["line"], "handler": r["handler"]}, "src": src})
         for c in r["flows"]:
             if c["flow"] is None:
                 continue
@@ -796,7 +799,7 @@ def assemble(screen_rows):
             site = {"file": c["file"], "line": c["line"]}
             if site not in op["call_sites"]:
                 op["call_sites"].append(site)
-        processes.append({"event_code": r["code"], "src": [],
+        processes.append({"event_code": r["code"], "src": src,
                           "details": [f"・{f} の要求ファイルをリクエストする"
                                       for f in dict.fromkeys(c["flow"] for c in r["flows"] if c["flow"] is not None)]})
     db_operations = [{"api_endpoint": {"action": k, "trigger_events": v["trigger_events"],

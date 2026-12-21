@@ -420,7 +420,8 @@ def _fill_src(out):
     # WHY: message_id の無い error_patterns の行(401・404 など)は id で引けないので、同じ action の下書きと認証の行から status_code で引く。
     # {(action, status): [src...]} と認証の {status: [src...]}。候補が1つに決まるときだけ付ける(推測しない)。
     st_src, auth_st_src = {}, {}
-    for p in draft_files("react"):
+    # WHY: MAUI の下書き(maui_draft.json)も events・event_processes の出典を持つので、react と一緒に読む(MAUI の出典が落ちないように)。
+    for p in draft_files("react") + draft_files("maui"):
         try:
             r = json.loads(p.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
