@@ -4,13 +4,15 @@ import argparse
 import json
 import os
 import re
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 
 from _maui_mock_layout import mock_ascii, mock_layout
 from _maui_design_facts import (
-    ENTRY_TYPES, alert_messages, binding_path, code_without_comments, processing_facts, ref, xaml_layout,
+    ENTRY_TYPES, SELECT_TYPES, alert_messages, binding_path, code_without_comments, processing_facts, ref, xaml_layout,
 )
+from _maui_logic_facts import called_services, check_sites, issuers
 from _units import split_partials
 from extract_maui_draft import vm_sources
 
@@ -27,8 +29,8 @@ def digest(value):
     return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
-def business_name(value):
-    return isinstance(value, str) and 0 < len(value.strip()) <= 60 and bool(
+def business_name(value, limit=60):
+    return isinstance(value, str) and 0 < len(value.strip()) <= limit and bool(
         re.search(r"[ぁ-んァ-ン一-龯]", value)) and not re.search(r"[\r\n{}<>\[\]]", value)
 
 
@@ -39,7 +41,7 @@ class Review:
         self.answers = answers
         self.questions = {}
 
-    def decide(self, key, question, evidence, choices=(), fallback="未確定"):
+    def decide(self, key, question, evidence, choices=(), fallback="未確定", limit=60):
         entry = {"question": question, "evidence": evidence, "choices": list(choices)}
         question_id = digest([key, entry])[:20]
         entry.update({"id": question_id, "field": key})
@@ -49,7 +51,7 @@ class Review:
         if question_id not in self.answers:
             return fallback
         answer = self.answers[question_id]
-        if not (answer in choices if choices else business_name(answer)):
+        if not (answer in choices if choices else business_name(answer, limit)):
             raise ValueError(f"回答の値が不正: {question_id}")
         entry["answer"] = answer.strip()
         return entry["answer"]
@@ -134,7 +136,7 @@ def _area_key(fact):
 # 入力欄の種類から型を決める表。辞書の型は 16_docx出力ハンドオフ §9「データ型」(string / number / boolean / date など)。
 # 選択(Picker)は選んだ値が文字列なので string。種別の列にコンボボックスと出る。
 DATA_TYPE_BY_KIND = {"Entry": "string", "AppEntry": "string", "Editor": "string", "SearchBar": "string",
-                     "Picker": "string", "DatePicker": "date", "Switch": "boolean", "CheckBox": "boolean",
+                     "Picker": "string", "AppDropDown": "string", "DatePicker": "date", "Switch": "boolean", "CheckBox": "boolean",
                      "Label": "string", "AppHeader": "string", "CollectionView": "array", "ListView": "array"}
 # 日付の書式見本(yyyy/MM/dd など)と読める Placeholder
 DATE_PICTURE = re.compile(r"[yMd]{1,4}([/.\-][yMd]{1,4}){2}")
@@ -193,7 +195,7 @@ def _remark(fact, index, names, facts):
     if kind in ENTRY_TYPES:
         if fact["readonly"]:
             return f"{name}の表示欄。読み取り専用。"
-        parts = [f"{name}の入力欄。"]
+        parts = [f"{name}の{'選択欄。候補から選ぶ' if kind in SELECT_TYPES else '入力欄'}。"]
         if fact["keyboard"] == "Numeric":
             parts.append("数字キーボードで入力する。")
         if fact["max_length"].isdigit():
@@ -250,7 +252,7 @@ def layout_data(facts, review):
             initial = review.decide(item_id + ".initial_value", "初期表示時の値", evidence)
         else:
             initial = "Blank"
-        kinds = {"Editor": "TextArea", "Picker": "ComboBox", "DatePicker": "Calendar",
+        kinds = {"Editor": "TextArea", "Picker": "ComboBox", "AppDropDown": "ComboBox", "DatePicker": "Calendar",
                  "Switch": "Checkbox", "CheckBox": "Checkbox", "Button": "Button",
                  "ImageButton": "Button", "CollectionView": "Grid", "ListView": "Grid",
                  # ジェスチャを受ける領域は、辞書(15_中間JSONスキーマ)の種別のうち Grid を使う(旧の設計書も Grid)
@@ -544,6 +546,83 @@ def process_rows(draft, implementation, layout, screen_name, apis, backends, rev
     return events, details, fronts, list(groups.values())
 
 
+def view_model_title(page):
+    """ViewModel が Title に入れる固定の文字列(直接の文字列か、Services の文字列定数)。
+
+    日本語のものが1種類だけのときに返し、読めなければ空。実行時にデータで替わる代入(関数の結果など)は数えない。
+    """
+    view_model = next(iter(vm_sources(os.path.abspath(page), str(Path(os.path.abspath(page)).parent.parent))), None)
+    if not view_model:
+        return ""
+    text = code_without_comments(Path(view_model).read_text(encoding="utf-8-sig"))
+    names = set()
+    for value in re.findall(r'(?<![\w.])(?:this\.)?Title\s*=(?!=)\s*([^;]+);', text):
+        value = value.strip()
+        constant = re.fullmatch(r"([A-Z]\w*)\.([A-Z]\w*)", value)
+        if constant:
+            file = Path(os.path.abspath(page)).parent.parent / "Services" / (constant[1] + ".cs")
+            found = file.is_file() and re.search(rf'\bconst\s+string\s+{constant[2]}\s*=\s*("[^"\\]*")\s*;',
+                                                 code_without_comments(file.read_text(encoding="utf-8-sig")))
+            value = found[1] if found else value
+        literal = re.fullmatch(r'"([^"\\{}]+)"', value)
+        if literal and business_name(literal[1]):
+            names.add(literal[1])
+    return names.pop() if len(names) == 1 else ""
+
+
+def logic_rows(services, review, source_files, issuer, fronts):
+    """5.4 計算式・5.5 共通ロジックの行。候補は機械で拾い、名称・式・内容は確認項目にする(未回答は「未確定」)。"""
+    calculations, common = [], []
+    ids = {front["name"]: front["process_id"] for front in fronts}
+    for service in services:
+        if service["kind"] == "check":
+            continue
+        calculation = service["kind"] == "calculation"
+        rows = calculations if calculation else common
+        key = f"{'CAL' if calculation else 'CL'}.{service['owner']}.{service['name']}"
+        evidence = {"src": service["src"]}
+        name = review.decide(key + ".name", "計算の名称" if calculation else "共通処理の名称", evidence)
+        content = review.decide(key + ".content", "計算の式(業務の言葉)" if calculation else "共通処理の内容(業務の言葉)",
+                                evidence, limit=300)
+        number = f"{'CA' if calculation else 'CL'}{len(rows) + 1}"
+        if calculation:
+            rows.append({"no": number, "name": name, "formula": content, "src": service["src"]})
+        else:
+            call = re.compile(rf"\b{service['owner']}\.{service['name']}\s*\(")
+            callers = dict.fromkeys(
+                ids[caller] for source in source_files if source.endswith(".cs")
+                for line, text in enumerate(code_without_comments(
+                    Path(source).read_text(encoding="utf-8-sig")).splitlines(), 1) if call.search(text)
+                for caller in issuer(source, line).split("・") if caller in ids)
+            # WHY: 操作のハンドラから辿れない呼出し(コンストラクタなど)は、画面を開くときの処理として最初の処理に結ぶ
+            # WHY: description は一覧の概要で 30 字以内の決まりなので名称を使い、内容は処理の欄に書く
+            rows.append({"no": number, "name": name, "description": name[:30], "expression": content,
+                         "used_by_processes_ids": list(callers) or [front["process_id"] for front in fronts[:1]],
+                         "runs_on": "端末アプリ", "processing_steps": [{"no": 1, "kind": "process", "description": content}],
+                         "src": service["src"]})
+    return calculations, common
+
+
+def validation_rows(sites, messages, layout, facts, issuer, review):
+    """5.3 の行。最大桁数の検査と、エラーメッセージを出して止める検査を、連番で返す。"""
+    rows = [{"field": item["item_name"], "rule": f"最大{fact['max_length']}文字", "applied_when": "画面入力時",
+             "kind": "入力長", "src": item["src"]}
+            for item, fact in zip(layout["items"], facts)
+            if fact["max_length"].isdigit() and fact["kind"] in ENTRY_TYPES and not fact["readonly"]]
+    ids = {message["message"]: message["message_id"] for message in messages}
+    for site in sites:
+        if "message" not in site:
+            continue
+        key = f"VL.{site['owner']}.{site['line']}"
+        evidence = {"src": ref(site["file"], site["line"]), "condition": site["condition"], "message": site["message"]}
+        when = issuer(site["file"], site["line"])
+        rows.append({"field": review.decide(key + ".field", "検査の対象の項目", evidence),
+                     "rule": review.decide(key + ".rule", "エラーにする条件", evidence, limit=200),
+                     "applied_when": f"{when or '画面操作'}の実行時。メッセージを出して処理を止める",
+                     "kind": "入力検査", "message_id": ids[site["message"]], "src": evidence["src"]})
+    return [{"no": f"VL{number}", **row} for number, row in enumerate(rows, 1)]
+
+
 def diagram_specs(screen_name, mock, events, fronts, backends):
     """構成図の spec(screen_config の diagrams)を、画面の事実から作る。形は 17_構成図生成.md。
 
@@ -669,6 +748,11 @@ def review_rows(questions, layout, fronts, events, apis, screen_name):
             target, display = "ファイル連携", f"{m[1]} {api.get(m[1], {}).get('name', '')}: {what}"
         elif m := re.fullmatch(r"FILE\.(.+)", key):
             target, display = "構成ファイル", f"{m[1]}: ファイルの役割の説明(1文)"
+        elif m := re.fullmatch(r"(CAL|CL)\.\w+\.\w+\.(name|content)", key):
+            target = "計算式" if m[1] == "CAL" else "共通ロジック"
+            display = f"{q['question']}(根拠の処理)"
+        elif re.fullmatch(r"VL\.\w+\.\d+\.(field|rule)", key):
+            target, display = "バリデーション", f"「{q['evidence']['message']}」の{q['question']}"
         elif key.startswith("extraction."):
             # WHY: 抽出器が書いた具体的な理由(どのメソッドのどの呼出しの何が読めないか)をそのまま確認事項にする。
             #      理由が無い旧形式の確認項目だけ従来の文面にする。
@@ -695,12 +779,15 @@ def main():
         merged = read_json(target)
         merged.update(state["sections"])
         merged["meta"].update(state["meta"])
-        merged["meta"].pop("generated_at", None)
+        merged["meta"]["generated_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
         ids = {}
         for i, event in enumerate(merged["events"], 1):
             code, event_id = event.pop("event_code"), f"EV{i}"
             ids[code] = event_id
             event.update({"no": event_id, "legacy_event_code": code})
+        # 合成は common_logic の No を数字に振り直すので、計算式(CA)と同じ形の ID に戻す
+        for row in merged.get("common_logic") or []:
+            row["no"] = f"CL{row['no']}" if str(row["no"]).isdigit() else row["no"]
         for proc in merged["event_processes"]:
             proc["event_ref"] = ids[proc.pop("event_code")]
         for op in merged["db_operations"]:
@@ -729,7 +816,9 @@ def main():
             if (source, line) not in attached and re.search(r"^\s*await\s+[\w.]+\.UploadOnlyAsync\s*\(", text):
                 unattached_uploads.extend(ref(source, line))
     naming = ftp_naming(args.page, hashes) if draft["db_operations"] or uploads or unattached_uploads else {}
-    messages = alert_messages(draft["source_files"], args.page, hashes)
+    services = called_services(draft["source_files"], args.page, hashes)
+    sites = check_sites(draft["source_files"], services)
+    messages = alert_messages(draft["source_files"], args.page, hashes, sites)
     project_config_bytes = args.project_config.read_bytes() if args.project_config else b"{}"
     project = json.loads(project_config_bytes)
     dictionary = project.get("maui_approved_names", {})
@@ -745,7 +834,8 @@ def main():
             or any(not isinstance(value, str) for value in approved["answers"].values())):
         raise ValueError("回答の形式または入力ハッシュが一致しない")
     review = Review(fingerprint, dictionary, approved["answers"])
-    screen_name = review.name("screen_name", Path(args.page).stem, title, {"src": ref(args.page, 1)})
+    screen_name = review.name("screen_name", Path(args.page).stem, title or view_model_title(args.page),
+                              {"src": ref(args.page, 1)})
     layout, initialization = layout_data(facts, review)
     # 3.1 の配置図。ASCII は図の PNG が作れなかったときだけ docx に出る代替
     mock = mock_layout(args.page, layout, {_area_key(f): i["area_ref"] for f, i in zip(facts, layout["items"])})
@@ -753,10 +843,15 @@ def main():
     apis, db_ops, backends = exchange_rows(draft, paths, layout, review, naming, uploads, unattached_uploads)
     events, details, fronts, groups = process_rows(
         draft, implementation, layout, screen_name, apis, backends, review, paths, uploads, facts)
-    validations = [{"no": f"VL{i}", "field": item["item_name"], "rule": f"最大{fact['max_length']}文字",
-                    "applied_when": "画面入力時", "kind": "入力長", "src": item["src"]}
-                   for i, (item, fact) in enumerate(zip(layout["items"], facts), 1)
-                   if fact["max_length"].isdigit() and fact["kind"] in ENTRY_TYPES and not fact["readonly"]]
+    # 発行元: 画面の操作の名前。初期表示から呼ぶ処理は「初期表示」
+    event_names = {event["event_code"]: front["name"] for event, front in zip(events, fronts)}
+    issuer = issuers(draft["source_files"], implementation, event_names)
+    for message in messages:
+        names = dict.fromkeys(name for source in message["src"] if source["file"].endswith(".cs")
+                              for name in issuer(source["file"], source["line_start"]).split("・") if name)
+        message["issued_by"] = list(names)
+    validations = validation_rows(sites, messages, layout, facts, issuer, review)
+    calculations, common_logic = logic_rows(services, review, draft["source_files"], issuer, fronts)
     for i, unknown in enumerate(draft["unresolved"], 1):
         review.decide(f"extraction.{i}", "未確定の操作または連携を確認する", {**unknown,
                       "src": ref(paths.get(unknown["file"], unknown["file"]), unknown["line"])})
@@ -765,6 +860,7 @@ def main():
     shown = review_rows(pending, layout, fronts, events, apis, screen_name)
     parts, unknown = split_partials({"screen_layout": layout, "events": events, "event_processes": details,
                                      "validations_frontend": validations, "messages_backend": messages,
+                                     "calculations": calculations, "common_logic": common_logic,
                                      "api_spec": apis, "db_operations": db_ops})
     if unknown:
         raise ValueError(f"共通 partial に所属しない欄: {unknown}")
@@ -782,7 +878,9 @@ def main():
         # WHY: 画面が使う Services のファイル(extract_maui_draft が related_files に集める)も file_rows が並べる。解析の入力ではないので入力ハッシュには入れない。
         "meta": {"frontend_files": frontend_files,
                  "screen_name": screen_name, "source_kind": "maui"},
-        "sections": {"initialization": {"overview": events[0]["content"], "items": initialization},
+        "sections": {**({} if validations else {"validations_none_reason": "最大桁数の指定と、エラーを出して止める検査がソースに無い"}),
+                     **({} if messages else {"messages_none_reason": "画面が出す固定の文面がソースに無い"}),
+                     "initialization": {"overview": events[0]["content"], "items": initialization},
                      "trigger_groups": groups, "front_processes": fronts, "backend_processes": list(backends.values()),
                      "maui_review": {"pending": [{"id": q["id"], "question": q["question"],
                                                   "target": shown[q["id"]][0], "display": shown[q["id"]][1],

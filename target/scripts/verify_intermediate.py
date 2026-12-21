@@ -416,6 +416,10 @@ def check_screen_terminology(merged: dict) -> list:
     # external 用の特殊カテゴリラベル
     external_labels = {"WebSocket受信", "DevToolsコンソール", "外部呼出"}
     authority = area_names | item_names | {screen_name_default} | external_labels
+    # MAUI は画面の論理名(meta.screen_name)が機能名(ページ名)と別なので、それも画面の呼び方として認める
+    meta = merged.get("meta", {})
+    if meta.get("source_kind") == "maui" and meta.get("screen_name"):
+        authority.add(meta["screen_name"])
 
     # ルール19: items.area_ref ⊆ areas.area_no
     for it in items:
@@ -1452,6 +1456,9 @@ def check_src(merged: dict, sc: dict) -> list:
     srcs = list(sc.get("source_files") or []) + [str(Path(sc.get("project_root") or ".") / f) for f in sc.get("backend_files") or []]
     allowed_files = {Path(f).resolve() for f in srcs}
     allowed_dirs = {p.parent for p in allowed_files}
+    # MAUI の計算・検査の根拠は、画面のソースに含めない Services にある
+    if (merged.get("meta") or {}).get("source_kind") == "maui" and sc.get("project_root"):
+        allowed_dirs.add((Path(sc["project_root"]) / "Services").resolve())
     line_counts = {}
     for name, r in rows:
         for s in r.get("src") or []:

@@ -1288,7 +1288,9 @@ function sectionDocInfo(meta) {
   // §1.3 本書の色の読み方（A4新設、2026-07-18）
   // 意味合い: 表内の意味的な背景色（メッセージ一覧のエラー/警告行等）が何を示すかを明示する凡例。
   //           16_docx出力ハンドオフ.md「1 表につき意味色は 3 色まで」の規定に対応した凡例表。
-  blocks.push(h3('1.3 本書の色の読み方'));
+  // MAUI は出した小節の数で番号を振る(1.2 が無い画面で 1.1 の次が 1.3 にならないように)
+  const colorNo = meta.source_kind === 'maui' ? 1 + [frontendFiles, backendFiles].filter(list => list.length > 0).length : 3;
+  blocks.push(h3(`1.${colorNo} 本書の色の読み方`));
   blocks.push(p('本書内の表で使用する背景色の意味は次のとおりです。色の意味は本書全体で統一しています。'));
   blocks.push(buildTable(
     ['色', '意味'],
@@ -1360,7 +1362,9 @@ function sectionProcessFlow(data) {
     h2('2. 構成図'),
     h3('2.1 業務フロー全体')
   ];
-  result.push(p(`${featureName}画面の業務フローを以下に示します。画面表示から主要な業務操作の完了までの一連の操作シーケンスを表現します。`));
+  // MAUI の機能名はページの物理名なので、本文には画面の論理名を出す
+  const flowName = meta.source_kind === 'maui' && meta.screen_name ? meta.screen_name.replace(/画面$/, '') : featureName;
+  result.push(p(`${flowName}画面の業務フローを以下に示します。画面表示から主要な業務操作の完了までの一連の操作シーケンスを表現します。`));
 
   // §3.1 処理構成図 PNG 埋め込み
   const diagram = (data.diagrams || []).find(d => d && d.id === 'process_structure');
@@ -1385,7 +1389,7 @@ function sectionProcessFlow(data) {
           alignment: AlignmentType.CENTER,
           children: [new ImageRun({
             type: 'png', data: imgData, transformation: { width: w, height: h },
-            altText: { title: processStructureCaptionTitle, description: `${featureName}画面の業務フロー`, name: diagram.id }
+            altText: { title: processStructureCaptionTitle, description: `${flowName}画面の業務フロー`, name: diagram.id }
           })]
         }));
         result.push(fig.paragraph);
@@ -1532,7 +1536,7 @@ function sectionScreenLayout(sl, data) {
           transformation: { width: w, height: h },
           altText: {
             title: screenStructureCaptionTitle,
-            description: `${((data && data.meta && data.meta.feature_name) || '対象画面')}画面の${isMock ? '配置' : '論理ブロック構成'}（diagram-design 生成 SVG）`,
+            description: `${((data && data.meta && (data.meta.source_kind === 'maui' && data.meta.screen_name ? data.meta.screen_name.replace(/画面$/, '') : data.meta.feature_name)) || '対象画面')}画面の${isMock ? '配置' : '論理ブロック構成'}（diagram-design 生成 SVG）`,
             name: diagram.id
           }
         })]
@@ -3199,6 +3203,21 @@ function sectionMessages(messages, opts = {}) {
     (m.emitted_by_api || []).join('\n')
   ]);
   const heading = level === 'h3' ? h3(`${prefix} メッセージ一覧`) : h2(`${prefix}. メッセージ一覧`);
+  if (opts.maui) {
+    // WHY: MAUI は API のエラー code も発行 API も無いので列を出さず、発行元の操作と日本語の種別を出す
+    const kinds = { error: 'エラー', warning: '警告', info: '情報' };
+    return [
+      heading,
+      buildTableCaption(prefix, 'メッセージ一覧').paragraph,
+      buildTable(
+        [getIdHeaderLabel('message', 'self'), 'メッセージID', '種別', '本文', '発行元の操作'],
+        messages.map(m => [String(m.message_id || ''), m.code || '', m.confirm ? '確認' : kinds[m.severity] || '',
+          m.message || '', (m.issued_by || []).join('\n') || '—']),
+        [2, 3, 2, 8, 5],
+        { rowFill: (row) => (row[2] === 'エラー' ? FILL_ERROR : row[2] === '警告' ? FILL_WARNING : undefined) }
+      )
+    ];
+  }
   return [
     heading,
     // B2（2026-07-19）: 主要一覧表への表番号キャプション試験導入（画面項目一覧・トリガー一覧と同方針）
@@ -4383,7 +4402,8 @@ function main() {
   // sectionProcesses 内部で §5.1 FR / §5.2 BE / §5.3 VL / §5.4 CA / §5.5 CL / §5.6 DB / §5.7 LG
   children.push(...sectionProcesses(data, maps));
   // v51: メッセージは §6 独立章（旧 §7）
-  children.push(...sectionMessages(data.messages, { prefix: '6', errorCodeByMessageId: buildErrorCodeByMessageId(data) }));
+  children.push(...sectionMessages(data.messages, { prefix: '6', errorCodeByMessageId: buildErrorCodeByMessageId(data),
+    maui: meta.source_kind === 'maui' }));
   // A2（2026-07-18）: 巻末 ID 索引。目次(TOC)が個別処理(h4/h5)を拾わない代わりに、
   // 全 ID をクリック1回で該当箇所へジャンプできる逆引き表として提供する。
   if (meta.source_kind === 'maui') {
@@ -4481,6 +4501,8 @@ function main() {
           margin: { top: MARGIN, right: MARGIN, bottom: MARGIN, left: MARGIN }
         }
       },
+      // MAUI はフッター(生成日時・ページ番号)とヘッダーを付ける(他の入力の出力は変えない)
+      ...(meta.source_kind === 'maui' ? { headers: { default: docHeader }, footers: { default: docFooter } } : {}),
       children
     }]
   });

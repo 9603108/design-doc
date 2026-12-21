@@ -36,7 +36,7 @@ node target/scripts/generate_design.js --dir /path/to/Views --all --output /path
 
 `--page` には `--config` で画面設定、`--source` で追加 C# を指定できる。共通の案件設定は `--project-config` で渡す。既定では XAML と同名の code-behind、および `x:DataType` で参照する ViewModel と基底クラスを探索する。出力先は MAUI のソースツリーの外に置く。画面ごとに中間 JSON、検査ログ、DOCX を保存し、同名の画面出力がすでにあれば保護する。
 
-終了コード 0 は全画面完了、1 は検査を通過した画面に未確定項目あり、2 は生成失敗あり。画面別の状態とログの場所は標準出力の JSON に出る。確認する欄は各画面の `intermediate/unresolved.json` に根拠と一緒に出る。LLM はその欄だけを確認し、根拠が足りない項目は回答しない。回答を取り込む操作は [MAUI の手順](prompts/_MAUI.md) を参照。
+終了コード 0 は全画面完了、1 は検査を通過した画面に未確定項目あり、2 は生成失敗あり。画面別の状態とログの場所は標準出力の JSON に出る。確認する欄は各画面の `intermediate/unresolved.json` に根拠と一緒に出る。LLM はその欄だけを確認し、根拠が足りない項目は回答しない。回答を取り込む操作は [MAUI の手順](prompts/_MAUI.md) を参照。`--dir --all` では `--answers` に画面ごとの `<ページ名>.json` を置いたディレクトリを渡す。5.3 バリデーション・5.4 計算式・5.5 共通ロジックの候補は ViewModel と Services から機械で挙げ、未回答は「未確定」と出る。
 
 **前提条件:**
 

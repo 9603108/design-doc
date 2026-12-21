@@ -118,8 +118,14 @@ function generate(page, output, options) {
     if (options['project-config']) {
         composeArgs.push('--project-config', options['project-config']);
     }
-    if (options.answers) {
-        composeArgs.push('--answers', options.answers);
+    // --answers がディレクトリなら画面ごとの <ページ名>.json を使う(無い画面は回答なし)
+    let answers = options.answers;
+    if (answers && fs.existsSync(answers) && fs.statSync(answers).isDirectory()) {
+        const file = path.join(answers, feature + '.json');
+        answers = fs.existsSync(file) ? file : undefined;
+    }
+    if (answers) {
+        composeArgs.push('--answers', answers);
     }
     const extractArgs = options.config ? ['--config', options.config] : ['--page', page];
     for (const source of options.source ?? []) {
@@ -173,12 +179,13 @@ function main() {
     });
     if (values.help) {
         console.log('node target/scripts/generate_design.js (--page <XAML> | --dir <Views> --all) --output <出力先>\n'
-            + '単画面オプション [--config <screen_config.json>] [--source <C#>] [--answers <answers.json>]\n'
-            + '共通オプション [--project-config <project_config.json>]');
+            + '単画面オプション [--config <screen_config.json>] [--source <C#>]\n'
+            + '共通オプション [--project-config <project_config.json>] [--answers <answers.json、--dir では <ページ名>.json を置いたディレクトリ>]');
         return 0;
     }
     if (Boolean(values.page) === Boolean(values.dir) || Boolean(values.dir) !== Boolean(values.all) || !values.output
-            || (values.dir && (values.config || values.answers || values.source))) {
+            || (values.dir && (values.config || values.source
+                || (values.answers && !(fs.existsSync(values.answers) && fs.statSync(values.answers).isDirectory()))))) {
         throw new Error('--page または --dir と --all の組を指定し、--output を指定してください。単画面オプションは --page 専用です。');
     }
     const pagePaths = values.page ? [values.page] : fs.readdirSync(values.dir, { withFileTypes: true })

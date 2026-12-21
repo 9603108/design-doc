@@ -29,7 +29,8 @@ function xmlPart(docx, part = 'word/document.xml') {
 
 // WHY: 最終フォルダ名は画面の日本語論理名になる。中間 JSON の位置で画面のフォルダを探す。
 function screenDir(root, feature) {
-    const found = fs.readdirSync(root).map(name => path.join(root, name))
+    // 再実行で残る作業フォルダ(.work-*)は最終成果物ではないので除く
+    const found = fs.readdirSync(root).filter(name => !name.startsWith('.')).map(name => path.join(root, name))
         .find(dir => fs.existsSync(path.join(dir, 'intermediate', feature + '.json')));
     if (!found) {
         throw new Error('no directory for ' + feature);
@@ -116,6 +117,29 @@ try {
     console.log('設計書の未確定項目: ' + issueCounts.reduce((sum, count) => sum + count, 0) + ' 件');
     console.log('結果ファイルの送信: ' + resultUploads + ' 件');
     assert.equal(resultUploads, 6);
+    // 移動依頼準備: 日本語の docx 名、1.1、3.3 の選択欄、計算式、バリデーション、章番号、生成日時
+    const prepResult = summary.results.find(result => path.parse(result.page).name === 'TransferOutPrepPage');
+    assert.equal(path.basename(prepResult.docx), '詳細設計書_移動依頼準備（出庫）.docx');
+    const prep = json(generatedFile(output, 'TransferOutPrepPage', 'intermediate', 'TransferOutPrepPage.json'));
+    const viewRow = prep.meta.frontend_files.find(row => row.path === 'Views/TransferOutPrepPage.xaml');
+    assert.equal(viewRow.kind, 'xaml');
+    assert.match(viewRow.description, /画面の配置の定義/);
+    const dropDowns = prep.screen_layout.items.filter(item => item.element.endsWith('DropDown'));
+    assert.deepEqual(dropDowns.map(item => [item.item_name, item.item_type, item.data_type]),
+        [['検品担当', 'ComboBox', 'string'], ['入庫倉庫', 'ComboBox', 'string']]);
+    assert.ok(prep.initialization.items.some(item => item.no === dropDowns[0].no));
+    assert.ok(prep.calculations.length > 0 && prep.calculations.every(row => row.formula === '未確定'));
+    assert.ok(prep.common_logic.every(row => /^CL\d+$/.test(row.no)));
+    assert.deepEqual(prep.validations.map(row => row.no), prep.validations.map((row, index) => 'VL' + (index + 1)));
+    assert.equal(prep.validations.filter(row => row.message_id).length, 6);
+    assert.ok(prep.meta.generated_at);
+    const prepBody = xmlPart(prepResult.docx);
+    assert.match(prepBody, /1\.2 本書の色の読み方/);
+    for (const term of ['発行 API', 'エラー code', 'TransferOutPrepPage画面']) {
+        const at = prepBody.indexOf(term);
+        assert.equal(at, -1, term + ': ' + prepBody.slice(Math.max(0, at - 600), at + 50).replace(/<[^>]+>/g, ' '));
+    }
+    assert.match(xmlPart(prepResult.docx, 'word/footer1.xml'), /生成日時: \d{4}\/\d{2}\/\d{2}/);
     const feature = 'InquiryShelfPage';
     const outputForPage = path.join(temp, 'single');
     const command = path.join(scripts, 'generate_design.js');
@@ -124,7 +148,8 @@ try {
     const docx = 'output/' + path.basename(summary.results.find(result => path.parse(result.page).name === feature).docx);
     const probe = ['--page', page];
     run(process.execPath, [command, ...probe, '--output', outputForPage], 1);
-    assert.deepEqual(json(generated(output, inter)), json(generated(outputForPage, inter)));
+    const withoutTime = file => { const data = json(file); delete data.meta.generated_at; return data; };
+    assert.deepEqual(withoutTime(generated(output, inter)), withoutTime(generated(outputForPage, inter)));
     const batchXml = xmlPart(generated(output, docx));
     assert.equal(batchXml, xmlPart(generated(outputForPage, docx)));
     assert.match(batchXml, /商品情報・棚情報/);

@@ -10,7 +10,9 @@ from maui_xaml_scan import is_event_attr
 
 
 XAML_NS = "http://schemas.microsoft.com/winfx/2009/xaml"
-ENTRY_TYPES = {"Entry", "AppEntry", "Editor", "SearchBar", "Picker", "DatePicker", "Switch", "CheckBox"}
+ENTRY_TYPES = {"Entry", "AppEntry", "Editor", "SearchBar", "Picker", "AppDropDown", "DatePicker", "Switch", "CheckBox"}
+# 選んだ値を持つ選択欄。項目の結び付き先は候補の一覧ではなく選んだ値にする
+SELECT_TYPES = {"Picker", "AppDropDown"}
 LEAF_TYPES = {"Button", "Label", "Image", "ImageButton", "ActivityIndicator", "ProgressBar",
               "AppHeader", "AppActionBar", "CollectionView", "ListView", "WebView", "BoxView"}
 TEXT_KEYS = ("Text", "Title", "Placeholder", "Content", "Description", "Name")
@@ -159,6 +161,13 @@ def xaml_layout(page):
             if len(headings) == 1:
                 label = display(headings[0])
                 heading_node = headings[0]
+            elif "StackLayout" in node["parent"]["kind"]:
+                # 縦に積む並びでは、入力欄の直前の見出しがその欄の名前
+                at = next(i for i, s in enumerate(siblings) if s is node)
+                before = siblings[at - 1] if at else None
+                if before and before["kind"] == "Label" and literal(before["attrs"].get("Text")):
+                    label = literal(before["attrs"]["Text"])
+                    heading_node = before
         # WHY: x:Name の無いスワイプ・行タップの項目は、操作の向きを項目名にする(名前が無いと論理名未定になるため)
         if not label and kind == "SwipeGestureRecognizer" and attrs.get("Direction") in ("Up", "Down"):
             label = {"Up": "上スワイプ", "Down": "下スワイプ"}[attrs["Direction"]]
@@ -185,7 +194,8 @@ def xaml_layout(page):
         items.append({
             "kind": kind, "name": attrs.get(f"{XAML_NS} Name"), "label": label,
             "text": next((literal(attrs.get(k)) for k in ("Text", "Title", "Content") if literal(attrs.get(k))), ""),
-            "binding": next((attrs[k] for k in ("Text", "ItemsSource", "SelectedItem", "Value", "IsChecked")
+            "binding": next((attrs[k] for k in (("SelectedItem",) if kind in SELECT_TYPES else ())
+                             + ("Text", "ItemsSource", "SelectedItem", "Value", "IsChecked")
                              if binding_path(attrs.get(k))), ""),
             "placement": placement, "command": attrs.get("Command") or attrs.get("ReturnCommand"),
             "readonly": attrs.get("IsReadOnly", "").lower() == "true",
@@ -286,8 +296,11 @@ def processing_facts(draft):
     return implementations, by_name
 
 
-def alert_messages(source_files, page, hashes):
-    """Read the second argument of known dialog calls when it is a literal or a constant."""
+def alert_messages(source_files, page, hashes, sites=()):
+    """Read the second argument of known dialog calls when it is a literal or a constant.
+
+    sites は _maui_logic_facts.check_sites の結果。検査の箇所の文面も一覧に入れ、各 site に message を書き戻す。
+    """
     csharp_string = CSHARP_STRING
     argument = rf"({csharp_string}|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)"
     alert = re.compile(rf"\b(ShowAlertAsync|ShowErrorAsync|ShowWarningAsync|ShowConfirmAsync|DisplayAlert)\s*\("
@@ -295,39 +308,58 @@ def alert_messages(source_files, page, hashes):
     project = Path(page).parent.parent
     project_files = {}
     messages = {}
+    calls = []
     for source_file in source_files:
         if not source_file.lower().endswith(".cs"):
             continue
         text = code_without_comments(Path(source_file).read_text(encoding="utf-8-sig"))
         for match in alert.finditer(text):
-            call, raw = match.groups()
-            sources = ref(source_file, text.count("\n", 0, match.start()) + 1)
-            if not raw.startswith('"'):
-                owner, *_, field = raw.split(".")
-                if owner not in project_files:
-                    project_files[owner] = [file for file in project.rglob(owner + ".cs")
-                                            if not {"obj", "bin", "Tests", ".git"}.intersection(file.relative_to(project).parts)]
-                files = project_files[owner]
-                if len(files) != 1:
-                    continue
-                constant = files[0]
-                data = constant.read_bytes()
-                hashes[str(constant.resolve())] = sha256(data).hexdigest()
-                constant_text = data.decode("utf-8-sig")
-                constants = list(re.finditer(rf"\bconst\s+string\s+{re.escape(field)}\s*=\s*({csharp_string})\s*;",
-                                             constant_text))
-                if len(constants) != 1:
-                    continue
-                raw = constants[0][1]
-                sources += ref(constant, constant_text.count("\n", 0, constants[0].start()) + 1)
-            try:
-                message = json.loads(raw)
-            except json.JSONDecodeError:
+            calls.append((*match.groups(), source_file, text.count("\n", 0, match.start()) + 1, None))
+    calls += [("", site["raw"], site["file"], site["line"], site) for site in sites]
+    for call, raw, source_file, line, site in calls:
+        sources = ref(source_file, line)
+        if not raw.startswith('"'):
+            owner, *_, field = raw.split(".")
+            if owner == "Messages":
+                owner = Path(source_file).stem
+            if owner not in project_files:
+                project_files[owner] = [file for file in project.rglob(owner + ".cs")
+                                        if not {"obj", "bin", "Tests", ".git"}.intersection(file.relative_to(project).parts)]
+            files = project_files[owner]
+            if len(files) != 1:
                 continue
-            if message:
-                severity = {"ShowErrorAsync": "error", "ShowWarningAsync": "warning"}.get(call, "info")
-                row = messages.setdefault((message, severity), {"message": message, "severity": severity, "src": []})
-                row["src"].extend(source for source in sources if source not in row["src"])
+            constant = files[0]
+            data = constant.read_bytes()
+            hashes[str(constant.resolve())] = sha256(data).hexdigest()
+            constant_text = data.decode("utf-8-sig")
+            constants = list(re.finditer(rf"\bconst\s+string\s+{re.escape(field)}\s*=\s*({csharp_string})\s*;",
+                                         constant_text))
+            if len(constants) != 1:
+                continue
+            raw = constants[0][1]
+            sources += ref(constant, constant_text.count("\n", 0, constants[0].start()) + 1)
+        try:
+            message = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not message:
+            continue
+        # WHY: 失敗の文面・検査で止める文面は「情報」にしない(呼出しが共通の ShowAlertAsync でも文面と箇所で分ける)
+        if call == "ShowErrorAsync" or "失敗" in message:
+            severity = "error"
+        elif call == "ShowWarningAsync" or site or re.search(
+                r"誤り|ください|下さい|上回|異な|できません|存在しません|警告|注意|確認してください", message):
+            severity = "warning"
+        else:
+            severity = "info"
+        row = messages.setdefault(message, {"message": message, "severity": severity, "src": []})
+        if ("info", "warning", "error").index(severity) > ("info", "warning", "error").index(row["severity"]):
+            row["severity"] = severity
+        if call == "ShowConfirmAsync":
+            row["confirm"] = True
+        row["src"].extend(source for source in sources if source not in row["src"])
+        if site is not None:
+            site["message"] = message
     for i, message in enumerate(messages.values(), 1):
         prefix = {"error": "E", "warning": "W", "info": "I"}[message["severity"]]
         message["message_id"] = message["code"] = f"MS{prefix}{i:05d}"
