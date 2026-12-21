@@ -86,6 +86,10 @@ class Review:
 #      根拠の行は領域の src に残す。接続: layout_data の _area_name が引く。
 AREA_BY_KIND = {"AppHeader": ("ヘッダエリア", "画面上端の題名の帯"),
                 "AppActionBar": ("操作キーエリア", "画面下端の操作キーの帯")}
+# WHY: 操作キーの帯の項目も、部品の種別だけで論理名が決まるので確認項目にしない(領域名と同じ規則)。根拠の行は項目の src(帯の XAML の行)に残る。
+#      題名の帯(AppHeader)は表示する題名が画面ごとに違う(Title の Binding)ので、ここには入れず従来どおり項目名を確かめる。
+#      接続: layout_data が項目名を決めるときに引く。
+ITEM_NAME_BY_KIND = {"AppActionBar": "操作キー帯"}
 
 
 def _machine_area_name(members):
@@ -273,7 +277,8 @@ def layout_data(facts, review):
         item_id = f"IT{number}"
         binding = binding_path(fact["binding"])
         evidence = {"src": fact["src"], "binding": fact["binding"], "element": fact["name"] or fact["kind"]}
-        name = review.name(item_id + ".item_name", binding or fact["name"], fact["label"], evidence)
+        name = review.name(item_id + ".item_name", binding or fact["name"],
+                           fact["label"] or ITEM_NAME_BY_KIND.get(fact["kind"], ""), evidence)
         active = fact["active"]
         visible = fact["visible"]
         if active == "未確定":
@@ -332,6 +337,9 @@ def exchange_rows(draft, source_paths, layout, review, naming, uploads, unattach
         name = review.name(f"AP{index}.name", exchange.get("flow_label"), "",
                            {"src": sites, "code": action, "constant": exchange.get("flow_label")})
         req, resp, mappings, destinations = [], [], [], []
+        # WHY: 要求・応答ファイルの名前の組み立て(ftp_naming)が読めないと path が空になる。黙って空にせず、どの連携かを指して確認項目にする。
+        if not naming.get("request"):
+            review.decide(f"AP{index}.file_name", "要求ファイルと応答ファイルの名前の組み立て", {"src": sites})
         for field in exchange["request_fields"]:
             key = field["field"]
             label = review.name(f"AP{index}.request.{field['pos']}", key,
@@ -637,11 +645,15 @@ def review_rows(questions, layout, fronts, events, apis, screen_name):
             target, display = "操作", f"EV{m[1]}: 操作する対象の名称"
         elif m := re.fullmatch(r"(AP\d+)\.(\w+)(?:\.(\d+))?.*", key):
             what = {"name": "連携の名称", "request": f"要求ファイル第{m[3]}項目の名称",
-                    "response": f"応答ファイル第{int(m[3] or 0) + 1}列の名称", "destination": "応答の反映先の名称",
-                    "upload": "結果送信を起動する操作"}.get(m[2], q["question"])
+                    "response": f"応答ファイル第{int(m[3] or 0) + 1}列の名称(参照: {'・'.join(q['evidence'].get('field', {}).get('fields', []))})",
+                    "destination": "応答の反映先の名称",
+                    "upload": "結果送信を起動する操作", "file_name": "要求・応答ファイルの名前の組み立ての確認"}.get(m[2], q["question"])
             target, display = "ファイル連携", f"{m[1]} {api.get(m[1], {}).get('name', '')}: {what}"
         elif key.startswith("extraction."):
-            target, display = "ソース解析", "画面の操作から追えない箇所の確認"
+            # WHY: 抽出器が書いた具体的な理由(どのメソッドのどの呼出しの何が読めないか)をそのまま確認事項にする。
+            #      理由が無い旧形式の確認項目だけ従来の文面にする。
+            reason = q["evidence"].get("reason", "").removeprefix("ソースで判断できなかった所: ")
+            target, display = "ソース解析", reason or "画面の操作から追えない箇所の確認"
         rows[q["id"]] = (target, display)
     return rows
 

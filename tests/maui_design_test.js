@@ -62,7 +62,8 @@ try {
         drafts.reduce((sum, draft) => sum + draft.events.length, 0),
         drafts.reduce((sum, draft) => sum + draft.unresolved.length, 0),
         drafts.filter(draft => draft.unresolved.length === 0).length,
-    ], [27, 138, 22, 24]);
+    // 移動依頼準備(出庫)・棚卸準備は、F3 が補助の呼出し(コマンドを渡す形)で ViewModel の確定へ辿れるようになり、未解決が2件減った(22→20、未解決0の画面 24→26)
+    ], [27, 138, 20, 26]);
     const output = path.join(temp, 'design');
     const batchStart = performance.now();
     const generation = run(process.execPath, [path.join(scripts, 'generate_design.js'), '--dir', views, '--all',

@@ -562,11 +562,88 @@ def response_fields_of(layout, sources, dialogs=()):
     return [{"pos": n, "fields": e["fields"], "display": e["display"]} for n, e in sorted(by_pos.items())]
 
 
+def project_cs(unit_path):
+    """呼出元ファイルから上へたどり、直下に Models を持つ最初のフォルダ(MAUI の根)と、その下の Models・Services・ViewModels の .cs 一覧を返す。
+
+    WHY: 要求の型(PDAFnnModel)の宣言元は、ViewModel の外(Services の検査クラス・Models)にあることがある。Tests・bin・obj は読まない。
+    呼出元: request_model_of()。
+    """
+    d = os.path.dirname(unit_path)
+    while not os.path.isdir(os.path.join(d, "Models")) and os.path.dirname(d) != d:
+        d = os.path.dirname(d)
+    files = [os.path.join(d, sub, f) for sub in ("Models", "Services", "ViewModels")
+             if os.path.isdir(os.path.join(d, sub)) for f in sorted(os.listdir(os.path.join(d, sub))) if f.endswith(".cs")]
+    return d, files
+
+
+def request_model_of(unit, text, var):
+    """要求の変数 var の型(PDAFnnModel)を、呼出しのあるメソッドの本文 text から決める。戻り: (クラス名, 初期化子を読むメソッドの (unit, m) または None, 読めない理由)。
+
+    WHY: 要求は var r = new PDAFnnModel なら VM の中で作るが、var r = result.Request!(検査結果の欄)や var r = Rules.BuildRequest(...)(検査クラスの戻り値)のこともある。
+    後者は欄・メソッドの宣言の型を Models・Services・ViewModels の .cs から1つに決め、その宣言元メソッドの new PDAFnnModel の初期化子を読む。型が複数に割れるなら推測せず理由に残す。
+    呼出元: uploads_in()。呼出先: project_cs()・load_cs_units()・find_methods()。
+    """
+    x = re.search(r"var\s+" + re.escape(var) + r"\s*=\s*new\s+(PDAF\d+Model)\b", text)
+    if x:
+        return x.group(1), None, ""
+    e = re.search(r"var\s+" + re.escape(var) + r"\s*=\s*([^;]+);", text)
+    if not e:
+        return None, None, f"変数 {var} の代入(var {var} = …;)が呼出しと同じメソッドに無い"
+    expr = e.group(1).strip().rstrip("!").strip()
+    prop = re.fullmatch(r"(?:[\w?]+\.)+(\w+)", expr)
+    call = re.fullmatch(r"(?:[\w?]+\.)*(\w+)\s*\(.*\)", expr, re.S)
+    name = (prop or call).group(1) if prop or call else None
+    if not name:
+        return None, None, f"変数 {var} の代入式({expr})が、欄の参照(a.B)でもメソッド呼出しでもない"
+    decl = re.compile((r"\b(PDAF\d+Model)\??\s+" + name + r"\s*\(") if call and not prop
+                      else (r"\b(PDAF\d+Model)\??\s+" + name + r"\b(?!\s*\()"))
+    d, files = project_cs(unit["path"])
+    found = [(p, mm.group(1)) for p in files for line in read_lines(p) for mm in [decl.search(line)] if mm]
+    classes = sorted({c for _, c in found})
+    if len(classes) != 1:
+        return None, None, (f"{name} を戻り値・欄の型に持つ PDAFnnModel の宣言が{'見つからない' if not classes else '複数(' + '・'.join(classes) + ')で1つに決まらない'}")
+    cls, owner = classes[0], load_cs_units([found[0][0]])[0]
+    # WHY: 戻り値の型が cls のメソッドは、その本体が初期化子(new cls { … } または target-typed の new() { … })を持つ。欄の型が cls の場合は、new cls を含むメソッドを探す
+    if call and not prop:
+        holders = [(owner, mm) for mm in owner["methods"] if mm["name"] == name]
+    else:
+        holders = [(owner, mm) for mm in owner["methods"]
+                   if re.search(r"\bnew\s+" + cls + r"\b", "\n".join(owner["lines"][mm["line"] - 1:body_end(owner, mm)]))]
+    return cls, (holders[0] if len(holders) == 1 else None), ""
+
+
+def model_values(lines, var, cls, typed=False):
+    """メソッドの行 lines から、変数 var(型 cls)の欄の代入式を 名前 → 式 で返す(new cls の初期化子の行と var.名前 = 式; の行)。
+
+    WHY: 初期化子の { は new の行と同じとは限らない(次の行に来る)ので、new cls を見たら { の行まで待つ。呼出元: uploads_in()。
+    """
+    vals, init, pending = {}, False, False
+    # typed=True: 型を書かない new() も初期化子の始まりとする(戻り値の型が cls のメソッドの本体を読むときだけ)
+    start = re.compile(r"new\s+" + cls + r"\b" + (r"|new\s*\(\s*\)" if typed else ""))
+    for line in lines:
+        if not init and not pending and start.search(line):
+            pending = True
+        if pending and "{" in line:
+            init, pending, seg = True, False, line.split("{", 1)[1]
+        elif init:
+            seg = line
+        else:
+            mm = re.match(r"\s*" + re.escape(var) + r"\.(\w+)\s*=\s*(.+?)\s*[,;]?\s*$", line)
+            if mm:
+                vals[mm.group(1)] = mm.group(2)
+            continue
+        init = "}" not in seg
+        mm = re.match(r"\s*(\w+)\s*=\s*(.+?)\s*[,;]?\s*$", seg.split("}")[0])
+        if mm:
+            vals[mm.group(1)] = mm.group(2)
+    return vals
+
+
 def uploads_in(unit, m):
     """メソッド m の本体にある UploadThenDownloadAsync 呼出を、流れ名(flow)と出典つきで返す。"""
     end = body_end(unit, m)
     # WHY: 第1引数 a は電文コードの定数ではなく、要求の型の変数から決まる。型 → Models の定義 → Services の定数の順にたどって電文コードを得る。
-    # 文字列リテラルの時は従来どおり流れ名にする。解決できないものは流れ名を None にし、呼出元が unresolved に出す。
+    # 文字列リテラルの時は従来どおり流れ名にする。解決できないものは流れ名を None にし、読めない理由(flow_why)を残して呼出元が unresolved に出す。
     out = []
     text = "\n".join(unit["lines"][m["line"] - 1:end])
     for u in unit["uploads"]:
@@ -574,55 +651,52 @@ def uploads_in(unit, m):
             a = u["firstArg"]
             lit = re.fullmatch(r'"([^"\\]*)"', a)
             flow, label, fields, notes = (lit.group(1) if lit else None), None, [], []
+            why = "" if lit else f"第1引数 {a} が、文字列でも 変数.ToSV2PDAString() の形でもない"
             layout = None  # 応答の電文の欄の対応(model_layout)。build_rows が XAML・VM と突き合わせて response_fields にする
             # (a) a が v.ToSV2PDAString()、(b) a が1語の変数 r で var r = v.ToSV2PDAString(); なら v を取る
             hit = re.fullmatch(r"(\w+)\.ToSV2PDAString\(\)", a)
             if not hit and re.fullmatch(r"\w+", a):
                 hit = re.search(r"var\s+" + re.escape(a) + r"\s*=\s*(\w+)\.ToSV2PDAString\(\)\s*;", text)
-            # (c) 同じメソッド本体の var v = new PDAFnnModel からクラス名 X を取る
-            x = re.search(r"var\s+" + re.escape(hit.group(1)) + r"\s*=\s*new\s+(PDAF\d+Model)\b", text) if hit else None
-            if x:
+                if not hit:
+                    why = f"第1引数の変数 {a} が、同じメソッドの var {a} = 変数.ToSV2PDAString(); で作られていない"
+            # (c) 要求の変数 v の型 X を取る(同じメソッドの new PDAFnnModel、無ければ欄・戻り値の宣言の型。request_model_of)
+            cls, holder, cwhy = request_model_of(unit, text, hit.group(1)) if hit else (None, None, "")
+            if hit and not cls:
+                why = cwhy
+            if cls:
                 # (d) 呼出元ファイルから上へたどり、直下に Models を持つ最初のフォルダを P とする
-                d = os.path.dirname(unit["path"])
-                while not os.path.isdir(os.path.join(d, "Models")) and os.path.dirname(d) != d:
-                    d = os.path.dirname(d)
-                xcs = os.path.join(d, "Models", x.group(1) + ".cs")
+                d, _ = project_cs(unit["path"])
+                xcs = os.path.join(d, "Models", cls + ".cs")
                 pa = os.path.join(d, "Services", "PdaProtocol.cs")
                 t = re.search(r"Type\s*=\s*PdaProtocol\.MessageType\.(\w+)\s*;", "\n".join(read_lines(xcs))) if os.path.isfile(xcs) else None
+                why = "" if t and os.path.isfile(pa) else f"{cls} に Type = PdaProtocol.MessageType.○○; の指定が読めない"
                 # (e) Type の定数名 N から、PdaProtocol.cs の電文コード C を得る
                 if t and os.path.isfile(pa):
                     label = t.group(1)
                     c = re.search(r'const\s+string\s+' + label + r'\s*=\s*"(\d\d)"\s*;', "\n".join(read_lines(pa)))
                     flow = c.group(1) if c else None
+                    why = "" if c else f"電文種別の定数 {label} が PdaProtocol に2桁の文字列として定義されていない"
                     # (f) ToSV2PDAString の sb.Append の並びが要求の項目の順（1番目は Type）
                     layout = model_layout(xcs)
                     cs = load_cs_units([xcs])[0]
                     names = []
                     for cu, cm in find_methods([cs], "ToSV2PDAString")[:1]:
                         names, notes = request_items("\n".join(cu["lines"][cm["line"] - 1:body_end(cu, cm)]))
-                    # (g) VM の本体から 名前 → 式 を取る（new X の初期化子の行と v.名前 = 式; の行）
-                    # WHY: 初期化子の { は new の行と同じとは限らない(次の行に来る)ので、new X を見たら { の行まで待つ
-                    vals, init, pending = {}, False, False
-                    for line in unit["lines"][m["line"] - 1:end]:
-                        if not init and not pending and re.search(r"new\s+" + x.group(1) + r"\b", line):
-                            pending = True
-                        if pending and "{" in line:
-                            init, pending, seg = True, False, line.split("{", 1)[1]
-                        elif init:
-                            seg = line
-                        else:
-                            mm = re.match(r"\s*" + re.escape(hit.group(1)) + r"\.(\w+)\s*=\s*(.+?)\s*[,;]?\s*$", line)
-                            if mm:
-                                vals[mm.group(1)] = mm.group(2)
-                            continue
-                        init = "}" not in seg
-                        mm = re.match(r"\s*(\w+)\s*=\s*(.+?)\s*[,;]?\s*$", seg.split("}")[0])
-                        if mm:
-                            vals[mm.group(1)] = mm.group(2)
+                    # (g) 要求を作るメソッドの本体から 名前 → 式 を取る(model_values)。VM の中で new するなら VM のメソッド、
+                    # 検査クラスなど別の所で new するなら、その宣言元メソッドを読む(request_model_of が決めた holder)
+                    if holder:
+                        hu, hm = holder
+                        hlines = hu["lines"][hm["line"] - 1:body_end(hu, hm)]
+                        hvar = re.search(r"var\s+(\w+)\s*=\s*new\s+" + cls + r"\b", "\n".join(hlines))
+                        vals = model_values(hlines, hvar.group(1) if hvar else hit.group(1), cls, typed=True)
+                    else:
+                        vals = model_values(unit["lines"][m["line"] - 1:end], hit.group(1), cls)
+                        if not vals and not re.search(r"\bnew\s+" + cls + r"\b", text):
+                            notes = notes + [f"要求の各項目の代入式を読めない({cls} の初期化子の宣言元メソッドが1つに決まらない)"]
                     fields = [{"pos": i, "field": n, "source": "PdaProtocol.MessageType." + label if n == "Type" else vals.get(n, "(未設定)")}
                               for i, n in enumerate(names, 1)]
-            out.append({"file": unit["file"], "line": u["line"], "flow": flow, "flow_label": label,
-                        "request_fields": fields, "expr": a, "field_notes": notes, "response_layout": layout})
+            out.append({"file": unit["file"], "line": u["line"], "flow": flow, "flow_label": label, "method": m["name"],
+                        "flow_why": why, "request_fields": fields, "expr": a, "field_notes": notes, "response_layout": layout})
     return out
 
 
@@ -660,15 +734,39 @@ def flows_of(units, handler):
     return found
 
 
+# await する補助の呼出しの引数から、本来の処理(ViewModel のコマンド・メソッド)を取り出す形。上から順に最初に当たったもの。
+# 例: await RunWithoutFieldEventsAsync(_viewModel.ConfirmCommand)(コマンドを渡す)、
+#     await Guard(() => _viewModel.SaveAsync())(ラムダ)、await Guard(_viewModel.SaveAsync)(メソッドグループ)
+FORWARD_COMMAND_RE = re.compile(r"\b(\w+Command)\b")
+FORWARD_LAMBDA_RE = re.compile(r"=>\s*(?:await\s+)?(?:[\w?!]+\.)*(\w+)\s*\(")
+FORWARD_GROUP_RE = re.compile(r"\s*(?:[\w?!]+\.)+(\w+)\s*")
+AWAIT_ARGS_RE = re.compile(r"(.*)\)\s*;")
+
+
+def forwarded_name(args):
+    """await する補助の呼出しの引数 args から、渡している処理の名前を返す(コマンド名・ラムダの中の呼出し・メソッドグループ)。無ければ None。
+
+    WHY: F3 のハンドラが RunWithoutFieldEventsAsync(_viewModel.ConfirmCommand) のように補助を挟むと、補助の本体(command.ExecuteAsync)から ViewModel へは辿れない。
+    引数に渡された名前を先に ViewModel のメソッドとして引く。呼出元: key_handlers()。
+    """
+    for rx in (FORWARD_COMMAND_RE, FORWARD_LAMBDA_RE):
+        m = rx.search(args)
+        if m:
+            return m.group(1)
+    m = FORWARD_GROUP_RE.fullmatch(args)
+    return m.group(1) if m else None
+
+
 def key_handlers(unit):
     """コードビハインドの PdaKey.Fn の case から、押したときに呼ばれるコマンド名（または await するメソッド名）を拾う。
 
     WHY: F キー押下は XAML のイベントに出ない。_MAUI.md §1 の動作の語（F キー押下）に当てるため、コードビハインドを読む。
     キーの直後の行から、次の case・default・switch の閉じ括弧・次のメンバーに当たるまでの間を読む。
     コマンドの Execute を優先し、無ければ await の呼出。同じ種類が複数あれば最後のもの（確定は後ろに来るため）。
+    await の呼出しの引数にコマンド・ラムダ・メソッドグループが渡されていれば、その名前を呼出し名にし、補助の名前は4番目に残す(forwarded_name)。
     本体の中の if や break では止めない(出荷準備の F3 は if の後に呼ぶ)。同じ行に次の PdaKey が続くときは、その手前までを読む。
-    呼出元: build_rows()。呼出先: なし。
-    戻り: [(キー名, 呼出し名, 行番号)]。
+    呼出元: build_rows()。呼出先: forwarded_name()。
+    戻り: [(キー名, 呼出し名, 行番号, 補助の名前または None)]。
     """
     key_re = re.compile(r"PdaKey\.(F\d+)\b")
     pk_re = re.compile(r"PdaKey\.\w+")
@@ -686,12 +784,15 @@ def key_handlers(unit):
                 nxt = pk_re.search(text) if j == 0 else None
                 if nxt:
                     text = text[:nxt.start()]
-                cmds += [(c.group(1), i + 1 + j) for c in cmd_re.finditer(text)]
-                awaits += [(a.group(1), i + 1 + j) for a in await_re.finditer(text)]
+                cmds += [(c.group(1), i + 1 + j, None) for c in cmd_re.finditer(text)]
+                for a in await_re.finditer(text):
+                    tail = AWAIT_ARGS_RE.match(text[a.end():])
+                    passed = forwarded_name(tail.group(1)) if tail else None
+                    awaits += [(passed or a.group(1), i + 1 + j, a.group(1) if passed else None)]
             pick = cmds or awaits
             if pick:
-                name, line = pick[-1]
-                out.append((m.group(1), name, line))
+                name, line, helper = pick[-1]
+                out.append((m.group(1), name, line, helper))
     return out
 
 
@@ -717,6 +818,32 @@ def page_closure(units, xaml_files):
     return out
 
 
+def flow_problems(f, with_flow=True):
+    """連携の呼出し f(uploads_in の戻りの1件)について、読めなかった所を unresolved の形(file・line・reason)の一覧で返す。
+
+    WHY: どのメソッドのどの呼出しの何が読めないかを理由に書く。呼出しは「参照: メソッド名 の連携呼出し(第1引数 …)」の括弧書きで示し、
+    本文には読める理由だけを書く(コード上の名前は参照の括弧内に限る)。with_flow=False は電文コードを数えない(初期表示の流れ)。呼出元: build_rows()。
+    """
+    place = f"参照: {f['method']} の連携呼出し(第1引数 {f['expr']})"
+    out = []
+    if with_flow and f["flow"] is None:
+        out.append({"file": f["file"], "line": f["line"],
+                    "reason": f"ソースで判断できなかった所: 要求ファイルの電文コードが読めない({place})。{f['flow_why']}"})
+    for note in f["field_notes"]:
+        out.append({"file": f["file"], "line": f["line"],
+                    "reason": f"ソースで判断できなかった所: 要求ファイルの項目が読めない({place})。{note}"})
+    return out
+
+
+def method_at(units, file, line):
+    """ファイル名 file の line 行を含むメソッドの名前。無ければ空。呼出元: build_rows()。"""
+    for u in units:
+        if u["file"] == file:
+            encl = [x for x in u["methods"] if x["line"] <= line <= body_end(u, x)]
+            return max(encl, key=lambda x: x["line"])["name"] if encl else ""
+    return ""
+
+
 def build_rows(screen, xaml_files, units):
     """EV00(初期表示)と項目ごとのイベントを作る。結べないものは unresolved に出し、events には入れない。
 
@@ -734,9 +861,7 @@ def build_rows(screen, xaml_files, units):
     unresolved = []
     # WHY: 初期表示の流れの注記も unresolved に出し、黙って落とさない(XAML・F キーの行も同じ形で出す)
     for f in rows[0]["flows"]:
-        for note in f["field_notes"]:
-            unresolved.append({"file": f["file"], "line": f["line"],
-                               "reason": f"ソースで判断できなかった所: {note}"})
+        unresolved += flow_problems(f, with_flow=False)
     for path in xaml_files:
         base = os.path.basename(path)
         for it in xaml_items(path):
@@ -758,12 +883,7 @@ def build_rows(screen, xaml_files, units):
                                    "reason": f"ソースで判断できなかった所: ハンドラ {it['handler']} の定義が .cs に無い"})
                 continue
             for f in flows:
-                if f["flow"] is None:
-                    unresolved.append({"file": f["file"], "line": f["line"],
-                                       "reason": f"ソースで判断できなかった所: 流れ名が式({f['expr']})"})
-                for note in f["field_notes"]:
-                    unresolved.append({"file": f["file"], "line": f["line"],
-                                       "reason": f"ソースで判断できなかった所: {note}"})
+                unresolved += flow_problems(f)
             rows.append({"code": f"EV{len(rows):02d}",
                          "trigger": f"{screen}の[項目番号]{it['name']}を{action}する。",
                          "action": action, "ui_label": it["display"], "file": base,
@@ -772,19 +892,18 @@ def build_rows(screen, xaml_files, units):
     for u in units:
         if not u["file"].endswith(".xaml.cs"):
             continue
-        for key, handler, line in key_handlers(u):
+        for key, handler, line, helper in key_handlers(u):
             flows = flows_of(units, handler)
+            # WHY: 補助に渡された名前(コマンド・ラムダ・メソッドグループ)の定義が .cs に無いときは、従来どおり補助そのものを呼出し先にする
+            if flows is None and helper:
+                handler = helper
+                flows = flows_of(units, handler)
             if flows is None:
                 unresolved.append({"file": u["file"], "line": line,
                                    "reason": f"ソースで判断できなかった所: ハンドラ {handler} の定義が .cs に無い({key})"})
                 continue
             for f in flows:
-                if f["flow"] is None:
-                    unresolved.append({"file": f["file"], "line": f["line"],
-                                       "reason": f"ソースで判断できなかった所: 流れ名が式({f['expr']})"})
-                for note in f["field_notes"]:
-                    unresolved.append({"file": f["file"], "line": f["line"],
-                                       "reason": f"ソースで判断できなかった所: {note}"})
+                unresolved += flow_problems(f)
             rows.append({"code": f"EV{len(rows):02d}", "trigger": f"{screen}の[キー]{key}を押下する。",
                          "action": "F キー押下", "ui_label": key, "file": u["file"],
                          "line": line, "handler": handler, "flows": flows})
@@ -793,8 +912,10 @@ def build_rows(screen, xaml_files, units):
     for u in units:
         for call in u["uploads"]:
             if (u["file"], call["line"]) not in attached:
+                where = method_at(units, u["file"], call["line"]) or "不明"
                 unresolved.append({"file": u["file"], "line": call["line"],
-                                   "reason": f"ソースで判断できなかった所: 画面の操作から追えない FTP 呼出(第1引数 {call['firstArg']})"})
+                                   "reason": (f"ソースで判断できなかった所: ファイル連携の呼出し(参照: {where} の第1引数 {call['firstArg']})が、"
+                                              f"画面のどの操作(タップ・Enter・F キー・初期表示)の呼出先からも{MAX_DEPTH}段までに辿れない")})
     # WHY: 応答側の画面対応は、流れごとの応答の欄(response_layout)を画面の全 Binding と VM の代入式に突き合わせて出す。
     # 流れの dict は assemble() が request_fields と同じ流儀で拾うので、ここで response_fields を足す。response_layout は内部用で出力に出さない。
     sources = [(None, [b for p in xaml_files for b in xaml_bindings(p)], vm_assignments(units))]
