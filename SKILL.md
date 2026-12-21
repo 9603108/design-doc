@@ -627,6 +627,7 @@ INPUT_JSON="target/intermediate/${FEATURE_NAME}.json" \
 #           レイアウト起因の可読性問題（図のはみ出し・広幅表・TOC未更新設定等）を機械検出する。
 #           ユーザー送付前の最終ゲート。ERROR があれば Phase 7 の生成元（generate_docx.js /
 #           中間JSON の embed_size 等）を見直してから再生成する。
+#           同じ検査で、docx 本文に旧システムの物理名（forbidden_terms_map のキー）が残っていないかも見る（レイアウト以外の項目）。
 python3 target/scripts/verify_docx_layout.py "target/output/詳細設計書_${FEATURE_NAME}.docx"
 
 # === Phase 8: ユーザー送付 ===

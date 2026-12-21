@@ -1029,7 +1029,7 @@ SPA構成時のみ。詳細は 12_API仕様.md 参照。`related_db_operations` 
 4. **パラメータの実体**: `parameters[]` は配列で、各要素の `name` と `description` の少なくとも一方が空でないこと（両方空は ERROR）
 5. **論理名整合**: 全ての `logical_column` / `logical_table` が `logical_names[]` に存在
 6. **メッセージID整合**: `validations[].message_id` ⊆ `messages[].message_id`
-7. **業務語彙チェック**（共通の規則）: `meta.feature_name` / `events[].trigger` / `event_processes[].overview` に旧システムの物理名（project_config の `forbidden_terms_map.terms` に書いた語）が含まれていないこと
+7. **業務語彙チェック**（共通の規則）: `meta.feature_name` / `events[].trigger` / `event_processes[].overview` に旧システムの物理名（project_config の `forbidden_terms_map.terms` に書いた語）が含まれていないこと。`logical_names` の `physical_column` と dataset 側の物理名は置換の鍵なので対象外。docx 本文に旧物理名が出ないことは docx 生成後の検査で確かめる
 8. **日付時刻フォーマット**: 文字列内の日時表現が `YYYY/MM/DD HH:MM` 形式（共通の規則）
 
 （ルール9・10は `process_flows[]` 関連のため 15A_旧スキーマアーカイブ.md へ移動済み。番号は `target/scripts/verify_intermediate.py` のdocstring参照との整合のため詰めていない）

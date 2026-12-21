@@ -6,13 +6,16 @@
           docx生成後・ユーザー送付前に必ず実行する（SKILL.md Phase 7.5）。
 接続情報: 入力 = target/output/{機能名}.docx（Packerで生成された直後のファイル、コマンドライン引数で指定）
           仕様根拠 = 14_チェックリスト.md「docx レイアウト検証」節
-標準ライブラリのみ使用（zipfile + xml.etree.ElementTree）、新規依存ゼロ。画面固有情報を一切持たない汎用スクリプト。
+標準ライブラリ（zipfile・xml.etree.ElementTree・re）と、同じフォルダの _config_loader（禁止語の設定を読む）だけを使う。外部パッケージは使わない。画面固有情報を一切持たない汎用スクリプト。
 """
 import json
+import re
 import sys
 import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
+
+from _config_loader import get_forbidden_terms_map
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
@@ -154,6 +157,31 @@ def check_initial_items_table(root, items):
     return [("ERROR", f"initialization.items が {len(items)} 件あるのに「{INIT_HEADING}」の表が docx に無い")]
 
 
+def check_forbidden_text(parts, feature):
+    """docx 本文（word/document.xml）に旧システムの物理名（禁止語）が残っていないかを、段落ごとに検査する。
+
+    目的: 禁止語の置換（generate_docx.js の sanitizeBusinessTerms）が漏らした語を、docx 上で見つける。
+    WHY: 物理名は置換の鍵として中間JSON の logical_names に残すため、docx 本文に出ないことはここで docx 生成後に確かめる。
+    接続情報: 呼出元 = main()（run_units.py の after が generate_docx.js の後にこのスクリプトを流す）。
+              禁止語の出どころ = _config_loader.get_forbidden_terms_map(feature)（verify_intermediate.py の check_forbidden_words と同じ設定）。
+    feature が無いとき、禁止語が0件のときは何も返さない。
+    """
+    if not feature:
+        return []
+    words = get_forbidden_terms_map(feature)
+    if not words:
+        return []
+    root = ET.fromstring(parts["word/document.xml"])
+    issues = []
+    for p in root.iter(w("p")):
+        text = "".join(t.text or "" for t in p.iter(w("t")))
+        for word in words:
+            # 英数字の単語境界で探す（Hinnm0 が Hinnm01 の一部に当たらないように）。置換後の「[業務語彙]」は旧名を含まないので当たらない
+            if re.search(rf"(?<![A-Za-z0-9]){re.escape(word)}(?![A-Za-z0-9])", text, re.IGNORECASE):
+                issues.append(("ERROR", f"docx 本文に旧システムの物理名 '{word}' が含まれている: '{text[:40]}'"))
+    return issues
+
+
 def selftest():
     def doc(text):
         return ET.fromstring(
@@ -206,6 +234,8 @@ def main():
         all_issues.append(("INFO", f"中間 JSON が無いため初期表示の表の検査を飛ばした: {inter}"))
     else:
         all_issues.extend(check_initial_items_table(root, load_initial_items(inter)))
+    # 禁止語の検査は機能名（中間JSON の名前）から設定を引く。docx 名から機能名が取れないときは飛ばす
+    all_issues.extend(check_forbidden_text(parts, inter.stem if inter is not None else None))
 
     errors = [i for i in all_issues if i[0] == "ERROR"]
     warns = [i for i in all_issues if i[0] == "WARN"]

@@ -222,6 +222,11 @@ def check_forbidden_words(merged: dict, forbidden_words: set) -> list:
 
     2026-10-05 汎用化: 禁止語は引数 forbidden_words で受ける（小文字化済みの集合。空なら何も検出しない）。
     接続情報: 呼出元 = main()。値の出どころは project_config の forbidden_terms_map.terms のキー。
+
+    走査するのは meta.feature_name・events[].trigger・events[].content・event_processes[].overview。
+    WHY: logical_names は物理名を置換の鍵として保持する欄（H2 手順書も physical_column に物理名を書く）なので、
+    走査すると正しい鍵を禁止語として誤検出する。そのため対象から外す。
+    docx 本文に旧物理名が残った場合は、docx 生成時の generate_docx.js の sanitizeBusinessTerms が「[業務語彙]」に置き換えて消す。
     """
     issues = []
 
@@ -244,16 +249,6 @@ def check_forbidden_words(merged: dict, forbidden_words: set) -> list:
     # event_processes[].overview
     for p in merged.get("event_processes", []):
         scan(f"event_processes[{p.get('event_code')}].overview", p.get("overview"))
-
-    # v50.5 phase 2.5.1 新規: logical_names[].physical_table / logical_table も旧システムの物理名の検出対象に追加
-    # 意味合い: 「logical_names[] に旧システム由来のテーブル名が
-    #          紛れ込み、§8 論理名対応表 docx に旧システムの名前がそのまま出力されてしまった」事故の再発防止。
-    #          旧 scan() 対象は events / event_processes / meta だけで、logical_names は盲点だった。
-    for ln in merged.get("logical_names", []):
-        scan(f"logical_names[no={ln.get('no')}].physical_table", ln.get("physical_table"))
-        scan(f"logical_names[no={ln.get('no')}].logical_table", ln.get("logical_table"))
-        scan(f"logical_names[no={ln.get('no')}].physical_column", ln.get("physical_column"))
-        scan(f"logical_names[no={ln.get('no')}].logical_column", ln.get("logical_column"))
 
     return issues
 
