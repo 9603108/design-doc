@@ -6,8 +6,8 @@ import os
 import re
 from hashlib import sha256
 from pathlib import Path
-from unicodedata import east_asian_width
 
+from _maui_mock_layout import mock_ascii, mock_layout
 from _maui_design_facts import (
     ENTRY_TYPES, alert_messages, binding_path, code_without_comments, processing_facts, ref, xaml_layout,
 )
@@ -125,48 +125,9 @@ def _area_name(number, members, review, used=()):
     return name, f"{name}。項目{len(members)}件"
 
 
-def _display_width(text):
-    return sum(2 if east_asian_width(c) in "WF" else 1 for c in text)
-
-
-def _area_labels(items, area_no):
-    """領域に置く項目の表示名(同名は1つ、操作キーの帯そのものは除く)。"""
-    labels = []
-    for item in items:
-        if item["area_ref"] != area_no or item["element"] == "AppActionBar":
-            continue
-        label = item["item_name"]
-        if item["item_type"] == "Button":
-            label = f"[{item['element']} {label}]" if re.fullmatch(r"F\d+", item["element"]) else f"[{label}]"
-        if label not in labels:
-            labels.append(label)
-    return labels
-
-
-def _ascii_diagram(layout, inner=44, max_lines=3):
-    """領域を上から下へ積んだ配置の図(等幅の文字)。全角は2桁として桁をそろえる。"""
-    border = "+" + "-" * (inner + 2) + "+"
-    rows = [border]
-    for area in layout["areas"]:
-        lines = [f"[{area['area_no']}] {area['area_name']}"]
-        current = ""
-        body = []
-        for label in _area_labels(layout["items"], area["area_no"]):
-            if current and _display_width("  " + current + " / " + label) > inner:
-                body.append(current)
-                current = label
-            else:
-                current = f"{current} / {label}" if current else label
-        if current:
-            body.append(current)
-        if len(body) > max_lines:
-            body = body[:max_lines]
-            body[-1] = body[-1] + " ..."
-        lines += ["  " + line for line in body]
-        for line in lines:
-            rows.append("| " + line + " " * max(inner - _display_width(line), 0) + " |")
-        rows.append(border)
-    return "\n".join(rows)
+def _area_key(fact):
+    """部品が属するエリアの鍵(一番外側の Grid.Row / Grid.Column)。layout_data のエリア分けと、3.1 の配置図(_maui_mock_layout)が同じ分け方を使う。"""
+    return tuple(fact["placement"][0]) if fact["placement"] else ("", "")
 
 
 # 入力欄の種類から型を決める表。辞書の型は 16_docx出力ハンドオフ §9「データ型」(string / number / boolean / date など)。
@@ -260,8 +221,7 @@ def _wants_remark_question(fact):
 def layout_data(facts, review):
     groups = {}
     for fact in facts:
-        levels = fact["placement"]
-        groups.setdefault(tuple(levels[0]) if levels else ("", ""), []).append(fact)
+        groups.setdefault(_area_key(fact), []).append(fact)
     areas = {}
     items, initializations = [], []
     for group, members in groups.items():
@@ -270,9 +230,7 @@ def layout_data(facts, review):
         areas[group] = {"area_no": f"AR{number}", "area_name": name, "screen_no": str(number),
                         "description": description, "src": members[0]["src"]}
     for fact in facts:
-        levels = fact["placement"]
-        group = tuple(levels[0]) if levels else ("", "")
-        area = areas[group]
+        area = areas[_area_key(fact)]
         number = len(items) + 1
         item_id = f"IT{number}"
         binding = binding_path(fact["binding"])
@@ -320,9 +278,7 @@ def layout_data(facts, review):
         item["remarks"] = text or "-"
     if not areas:
         areas[("", "")] = {"area_no": "AR1", "area_name": "表示項目エリア", "screen_no": "1", "description": "画面全体"}
-    layout = {"areas": list(areas.values()), "items": items}
-    layout["diagram_ascii"] = _ascii_diagram(layout)
-    return layout, initializations
+    return {"areas": list(areas.values()), "items": items}, initializations
 
 
 def exchange_rows(draft, source_paths, layout, review, naming, uploads, unattached_uploads):
@@ -556,15 +512,11 @@ def process_rows(draft, implementation, layout, screen_name, apis, backends, rev
     return events, details, fronts, list(groups.values())
 
 
-def _clip(text, limit):
-    return text if len(text) <= limit else text[:limit - 1] + "…"
-
-
-def diagram_specs(screen_name, layout, events, fronts, backends):
+def diagram_specs(screen_name, mock, events, fronts, backends):
     """構成図の spec(screen_config の diagrams)を、画面の事実から作る。形は 17_構成図生成.md。
 
     process_structure: 画面表示 -> 初期表示 -> 操作ごとの分岐(どの操作か)。連携を呼ぶ操作の下に連携先を置く。
-    screen_structure: 画面 > 画面全体 > 領域(領域に置く項目名を注記)。ラベルの先頭は領域番号(verify_intermediate の検査に合う形)。
+    screen_structure: 画面の配置図(type=screen_mock)。エリアを枠で描き、枠の中に XAML の行・列どおりラベルと入力欄を並べる。素は _maui_mock_layout.mock_layout。
     """
     be_names = {b["process_id"]: b["name"] for b in backends.values()}
     nodes = [{"id": "start", "label": f"{screen_name}を表示", "style": "start"}]
@@ -590,17 +542,13 @@ def diagram_specs(screen_name, layout, events, fronts, backends):
             nodes.append({"id": f"be{i}", "label": called, "style": "data"})
             edges.append({"from": f"op{i}", "to": f"be{i}"})
         prev, prev_label = f"d{i}", "いいえ"
-    children = [{"label": f"{area['area_no']} {area['area_name']}",
-                 "note": _clip("、".join(_area_labels(layout["items"], area["area_no"])), 36)}
-                for area in layout["areas"]]
     return {
         "process_structure": {"type": "flowchart", "title": "処理構成図", "doc_section": "§2.1",
                               "embed_size": {"width_px": 600, "height_px": 480},
                               "spec": {"nodes": nodes, "edges": edges}},
-        "screen_structure": {"type": "nested", "title": "画面構成図", "doc_section": "§3.1",
-                             "embed_size": {"width_px": 640, "height_px": 130 + 64 * len(children)},
-                             "spec": {"structure": [{"label": screen_name, "children": [
-                                 {"label": "画面全体", "children": children}]}]}},
+        "screen_structure": {"type": "screen_mock", "title": "画面構成図", "doc_section": "§3.1",
+                             "embed_size": {"width_px": 640, "height_px": 480},
+                             "spec": {"screen": screen_name, **mock}},
     }
 
 
@@ -724,6 +672,9 @@ def main():
     review = Review(fingerprint, dictionary, approved["answers"])
     screen_name = review.name("screen_name", Path(args.page).stem, title, {"src": ref(args.page, 1)})
     layout, initialization = layout_data(facts, review)
+    # 3.1 の配置図。ASCII は図の PNG が作れなかったときだけ docx に出る代替
+    mock = mock_layout(args.page, layout, {_area_key(f): i["area_ref"] for f, i in zip(facts, layout["items"])})
+    layout["diagram_ascii"] = mock_ascii(mock)
     apis, db_ops, backends = exchange_rows(draft, paths, layout, review, naming, uploads, unattached_uploads)
     events, details, fronts, groups = process_rows(
         draft, implementation, layout, screen_name, apis, backends, review, paths, uploads, facts)
@@ -746,7 +697,7 @@ def main():
     write_json(directory / f"{feature}_screen_config.json", {
         "feature_name": feature, "screen_name": screen_name, "source_files": draft["source_files"],
         "source_html_path": "", "project_root": str(Path(args.page).parent.parent),
-        "diagrams": diagram_specs(screen_name, layout, events, fronts, backends),
+        "diagrams": diagram_specs(screen_name, mock, events, fronts, backends),
     })
     write_json(directory / f"{feature}_project_config.json", project)
     write_json(state_file, {

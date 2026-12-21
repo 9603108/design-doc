@@ -33,6 +33,7 @@ build_ipo_flowchart_svg.py 自体は変更しない方針のため、import 経�
 import sys
 from collections import deque
 from pathlib import Path
+from unicodedata import east_asian_width
 
 import sys
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))  # G17: python3 -I でも同じフォルダの import を通す
@@ -685,6 +686,206 @@ def build_nested_svg(spec, embed_size=None):
 
 
 # ============================================================
+# screen_mock系（画面の配置図: エリアを枠で描き、枠の中に XAML の行・列どおりラベルと入力欄を並べる）
+# ============================================================
+# spec の形と素の作り方は _maui_mock_layout.py（要素 k: v / h / card / repeat / label / input / select / date /
+# check / button / keys / header / image / bar / busy / sep）。色は他の図と同じ COLOR を使う。
+
+_MOCK_W = 640
+_MOCK_MARGIN = 16
+_MOCK_GAP = 8
+_MOCK_PX_SCALE = 1.6  # 列の幅の指定(px)は、実画面(240px 幅)より図が広いので拡大して使う
+_MOCK_FAINT = "#8b93a5"
+_MOCK_INPUT_H = 28
+
+
+def _mk_text_w(text, size):
+    return sum(size if east_asian_width(c) in "WF" else size * 0.58 for c in text)
+
+
+def _mk_clip(text, size, width):
+    if _mk_text_w(text, size) <= width:
+        return text
+    out = ""
+    for c in text:
+        if _mk_text_w(out + c + "…", size) > width:
+            break
+        out += c
+    return out + "…"
+
+
+def _mk_text(x, y, text, size=12, fill=None, anchor="start", bold=False):
+    weight = ' font-weight="600"' if bold else ""
+    return (f'<text x="{x:.1f}" y="{y:.1f}" font-size="{size}" fill="{fill or COLOR["ink"]}" '
+            f'text-anchor="{anchor}"{weight}>{_esc(text)}</text>')
+
+
+def _mk_box(x, y, w, h, fill, stroke, dash=None, rx=6, width=1.2):
+    d = f' stroke-dasharray="{dash}"' if dash else ""
+    return (f'<rect x="{x:.1f}" y="{y:.1f}" width="{max(w, 1):.1f}" height="{h:.1f}" rx="{rx}" '
+            f'fill="{fill}" stroke="{stroke}" stroke-width="{width}"{d}/>')
+
+
+def _mk_nat(el):
+    """要素の自然な幅(Auto の列の幅に使う)。"""
+    k = el["k"]
+    if k == "label":
+        return max(_mk_text_w(line, 13) for line in el["text"].split("\n")) + 4
+    if k in ("input", "select", "date"):
+        return 120
+    if k in ("button", "check"):
+        return _mk_text_w(el["text"], 12) + 28
+    if k == "v":
+        return max(_mk_nat(c) for c in el["c"])
+    if k == "h":
+        return sum(_mk_nat(c["e"]) if c["e"] else 0 for c in el["c"]) + _MOCK_GAP * (len(el["c"]) - 1)
+    if k in ("card", "repeat"):
+        return _mk_nat(el["c"]) + 20
+    return 100
+
+
+def _mk_columns(el, w):
+    """横並びの列ごとの幅。px は拡大して固定、Auto は中身の幅、残りを * の比で分ける。"""
+    weights = el["w"]
+    avail = w - _MOCK_GAP * (len(weights) - 1)
+    widths = [0.0] * len(weights)
+    col = 0
+    natural = [0.0] * len(weights)
+    for cell in el["c"]:
+        if cell["e"] and cell["s"] == 1:
+            natural[col] = max(natural[col], _mk_nat(cell["e"]))
+        col += cell["s"]
+    for i, (kind, value) in enumerate(weights):
+        if kind == "px":
+            widths[i] = min(value * _MOCK_PX_SCALE, avail * 0.4)
+        elif kind == "auto":
+            widths[i] = min(natural[i], avail * 0.6)
+    stars = sum(value for kind, value in weights if kind == "star") or 1
+    rest = max(avail - sum(widths), 0)
+    for i, (kind, value) in enumerate(weights):
+        if kind == "star":
+            widths[i] = rest * value / stars
+    return widths
+
+
+def _mk_draw(el, x, y, w, out):
+    """配置の木の要素を (x, y) から幅 w で描き、使った高さを返す。"""
+    k = el["k"]
+    text = el.get("text", "")
+    if k == "label":
+        fill = _MOCK_FAINT if el.get("bound") else COLOR["ink"]
+        lines = text.split("\n")
+        for i, line in enumerate(lines):
+            out.append(_mk_text(x, y + 17 + 20 * i, _mk_clip(line, 13, w), 13, fill))
+        return 24 + 20 * (len(lines) - 1)
+    if k in ("input", "select", "date"):
+        readonly = k == "input" and el.get("ro")
+        out.append(_mk_box(x, y, w, _MOCK_INPUT_H, COLOR["backend_fill"] if readonly else COLOR["node_fill"], COLOR["muted"]))
+        room = w - (38 if k == "select" else 20)
+        out.append(_mk_text(x + 10, y + 18, _mk_clip(text, 12, room), 12, _MOCK_FAINT))
+        if k == "select":
+            out.append(_mk_text(x + w - 16, y + 18, "▼", 10, COLOR["muted"], "middle"))
+        return _MOCK_INPUT_H
+    if k == "button":
+        bw = min(w, _mk_text_w(text, 12) + 28)
+        out.append(_mk_box(x, y, bw, 30, COLOR["node_fill"], COLOR["link"], width=1.4))
+        out.append(_mk_text(x + bw / 2, y + 20, _mk_clip(text, 12, bw - 10), 12, COLOR["link"], "middle", True))
+        return 30
+    if k == "keys":
+        gap = 6
+        sw = (w - gap * 3) / 4
+        for i, (key, caption) in enumerate(el["slots"]):
+            sx = x + i * (sw + gap)
+            if caption:
+                out.append(_mk_box(sx, y, sw, 40, COLOR["node_fill"], COLOR["accent"], width=1.6))
+                out.append(_mk_text(sx + sw / 2, y + 15, key, 10, COLOR["muted"], "middle"))
+                out.append(_mk_text(sx + sw / 2, y + 32, _mk_clip(caption, 12, sw - 8), 12, COLOR["ink"], "middle", True))
+            else:
+                out.append(_mk_box(sx, y, sw, 40, COLOR["backend_fill"], "#b8b4a8", dash="4 3"))
+                out.append(_mk_text(sx + sw / 2, y + 25, key, 11, _MOCK_FAINT, "middle"))
+        return 40
+    if k == "header":
+        out.append(_mk_box(x, y, w, 30, COLOR["ink"], COLOR["ink"]))
+        out.append(_mk_text(x + 12, y + 20, _mk_clip(text, 13, w - 24), 13, "#ffffff", bold=True))
+        return 30
+    if k == "check":
+        out.append(_mk_box(x, y + 4, 16, 16, COLOR["node_fill"], COLOR["muted"], rx=3))
+        out.append(_mk_text(x + 24, y + 17, _mk_clip(text, 12, w - 24), 12, COLOR["ink"]))
+        return 24
+    if k == "image":
+        out.append(_mk_box(x, y, min(w, 120), 56, COLOR["node_fill"], COLOR["muted"], dash="4 3"))
+        out.append(_mk_text(x + min(w, 120) / 2, y + 33, _mk_clip(text, 12, 110), 12, _MOCK_FAINT, "middle"))
+        return 56
+    if k == "bar":
+        out.append(_mk_box(x, y, w, 22, COLOR["node_fill"], COLOR["border"], rx=3))
+        out.append(_mk_box(x + 2, y + 2, w * 0.3, 18, COLOR["link"], COLOR["link"], rx=2, width=0))
+        return 22
+    if k == "busy":
+        out.append(f'<circle cx="{x + 12:.1f}" cy="{y + 12:.1f}" r="9" fill="none" stroke="{COLOR["muted"]}" stroke-width="2" stroke-dasharray="10 6"/>')
+        return 24
+    if k == "sep":
+        out.append(f'<line x1="{x:.1f}" y1="{y + 3:.1f}" x2="{x + w:.1f}" y2="{y + 3:.1f}" stroke="{COLOR["muted"]}" stroke-width="1"/>')
+        return 6
+    if k == "card":
+        inner = []
+        h = _mk_draw(el["c"], x + 10, y + 10, w - 20, inner)
+        out.append(_mk_box(x, y, w, h + 20, COLOR["node_fill"], "#c9ccd6", rx=8))
+        out.extend(inner)
+        return h + 20
+    if k == "repeat":
+        h = _mk_draw(el["c"], x, y, w, out)
+        ghost = []
+        _mk_draw(el["c"], x, y + h + 10, w, ghost)
+        out.append('<g opacity="0.5">' + "".join(ghost) + "</g>")
+        return 2 * h + 10
+    if k == "v":
+        cursor, previous = 0, None
+        for child in el["c"]:
+            if previous:
+                cursor += 4 if previous["k"] == "label" and child["k"] in ("input", "select", "date") else _MOCK_GAP
+            cursor += _mk_draw(child, x, y + cursor, w, out)
+            previous = child
+        return cursor
+    if k == "h":
+        widths = _mk_columns(el, w)
+        col, height = 0, 0
+        for cell in el["c"]:
+            cx = x + sum(widths[:col]) + _MOCK_GAP * col
+            cw = sum(widths[col:col + cell["s"]]) + _MOCK_GAP * (cell["s"] - 1)
+            if cell["e"]:
+                height = max(height, _mk_draw(cell["e"], cx, y, cw, out))
+            col += cell["s"]
+        return height
+    return 0
+
+
+def _mk_frame(parts, x, y, w, tree, title, fill, stroke, dash=None):
+    """エリアの枠。枠の上端の見出しは、他の構成図の入れ子の箱と同じく枠線に重ねる。戻り: 枠の高さ。"""
+    inner = []
+    h = _mk_draw(tree, x + 14, y + 22, w - 28, inner) + 22 + 14
+    parts.append(_mk_box(x, y, w, h, fill, stroke, dash=dash, rx=8, width=1.4))
+    label_w = _mk_text_w(title, 12) + 16
+    parts.append(f'<rect x="{x + 8:.1f}" y="{y - 9:.1f}" width="{label_w:.1f}" height="18" fill="{COLOR["bg"]}"/>')
+    parts.append(_mk_text(x + 14, y + 4, title, 12, COLOR["ink"], bold=True))
+    parts.extend(inner)
+    return h
+
+
+def build_screen_mock_svg(spec, embed_size=None):
+    """画面の配置図(spec.areas[] と spec.overlays[])から SVG を組み立てる。高さは中身で決まる。"""
+    parts = [f'<rect width="100%" height="100%" fill="{COLOR["bg"]}"/>']
+    x, width = _MOCK_MARGIN, _MOCK_W - 2 * _MOCK_MARGIN
+    y = _MOCK_MARGIN + 12
+    for area in spec.get("areas", []):
+        y += _mk_frame(parts, x, y, width, area["tree"], f'[{area["id"]}] {area["name"]}',
+                       COLOR["trigger_fill"], COLOR["border"]) + 22
+    for overlay in spec.get("overlays", []):
+        y += _mk_frame(parts, x, y, width, overlay["tree"], overlay["title"],
+                       "#fffaf5", COLOR["accent"], dash="6 4") + 22
+    return _wrap_svg(_MOCK_W, y - 22 + _MOCK_MARGIN, parts)
+
+
+# ============================================================
 # ディスパッチ + CLI
 # ============================================================
 
@@ -707,6 +908,8 @@ def build_svg(feature_name, diagram_id):
 
     if diagram_type == "nested":
         svg = build_nested_svg(spec, embed_size)
+    elif diagram_type == "screen_mock":
+        svg = build_screen_mock_svg(spec, embed_size)
     else:
         svg = build_flowchart_svg(spec, embed_size)
 
@@ -764,6 +967,8 @@ def main():
     print(f"OK: {out_path} ({len(html.encode('utf-8'))} bytes)")
     if diagram_type == "nested":
         print(f"  type: nested / root items: {len(spec.get('structure', []))}")
+    elif diagram_type == "screen_mock":
+        print(f"  type: screen_mock / areas: {len(spec.get('areas', []))}")
     else:
         print(f"  type: {diagram_type} / nodes: {len(spec.get('nodes', []))} / edges: {len(spec.get('edges', []))}")
 

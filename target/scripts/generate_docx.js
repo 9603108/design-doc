@@ -1507,22 +1507,24 @@ function sectionScreenLayout(sl, data) {
   ];
 
   const diagram = ((data && data.diagrams) || []).find(d => d && d.id === 'screen_structure');
+  // 画面配置図（type=screen_mock、MAUI）は、図の画像1枚だけを出す。ASCII 図は、画像が作れなかった（または埋め込めなかった）ときだけ出す代替。
+  // それ以外の画面（論理エリア図）は従来どおり、配置の ASCII 図の後に論理エリア図を続けて出す。
+  const isMock = !!(diagram && diagram.type === 'screen_mock');
   let svgEmbedded = false;
   // 接続情報: SVG ではなく PNG 経由で埋め込む（Wordバージョン互換性問題の対処、svg_to_png.py で生成）
-  // 配置の図（ascii = screen_layout.diagram_ascii）を先に出し、論理エリア図（PNG）をその後に続けて出す。配置と論理エリアは別の図なので両方を載せる。
-  result.push(...asciiBlock(ascii));
+  const figure = [];
   if (diagram && diagram.png_path && fs.existsSync(diagram.png_path)) {
     try {
       // A3（2026-07-19）: 図番号を先に採番し、図の直前に参照文を入れる。
       // B3（2026-07-19）: diagram.caption が指定されていれば優先使用、未指定なら diagram.title にフォールバック。
       const screenStructureCaptionTitle = diagram.caption || diagram.title || '画面構成図';
       const fig = buildFigureCaption('3', screenStructureCaptionTitle);
-      result.push(p(`当画面の論理エリア構成を${fig.label}に示します。`));
+      figure.push(p(`当画面の論理エリア構成を${fig.label}に示します。`));
       const imgData = fs.readFileSync(diagram.png_path);
       // PNG実寸からアスペクト比固定で h 算出（横伸び問題対策、v8）
       const displayWidth = (diagram.embed_size && diagram.embed_size.width_px) || 640;
       const { width: w, height: h } = calcAspectFit(diagram.png_path, displayWidth);
-      result.push(new Paragraph({
+      figure.push(new Paragraph({
         alignment: AlignmentType.CENTER,
         children: [new ImageRun({
           type: 'png',
@@ -1530,22 +1532,27 @@ function sectionScreenLayout(sl, data) {
           transformation: { width: w, height: h },
           altText: {
             title: screenStructureCaptionTitle,
-            description: `${((data && data.meta && data.meta.feature_name) || '対象画面')}画面の論理ブロック構成（diagram-design 生成 SVG）`,
+            description: `${((data && data.meta && data.meta.feature_name) || '対象画面')}画面の${isMock ? '配置' : '論理ブロック構成'}（diagram-design 生成 SVG）`,
             name: diagram.id
           }
         })]
       }));
-      result.push(fig.paragraph);
+      figure.push(fig.paragraph);
       // B3（2026-07-19）: diagram.reading_note があれば FIGURE_READING_NOTES の代わりに使用。
       const screenStructureReadingNote = diagram.reading_note || FIGURE_READING_NOTES.screen_structure;
       if (screenStructureReadingNote) {
-        result.push(p(screenStructureReadingNote));
+        figure.push(p(screenStructureReadingNote));
       }
       svgEmbedded = true;
     } catch (e) {
+      figure.length = 0;
       console.warn(`[warn] 画面構成図SVG埋め込み失敗 (${diagram.png_path}): ${e.message}. ASCIIフォールバック`);
     }
   }
+  if (!(isMock && svgEmbedded)) {
+    result.push(...asciiBlock(ascii));
+  }
+  result.push(...figure);
 
   // v20: §4.2 画面エリア一覧（areas[] の権威定義表示）
   // v22: 「画面#」列を削除（area_no と screen_no が一対一で冗長というレビュー指摘対応）

@@ -38,14 +38,20 @@ function buildDiagrams(feature, intermediate, python, logPath) {
         }
     }
     const made = [];
+    // WHY: 図は1枚ずつ作る。1枚の失敗で、ほかの図(3.1 の画面配置図と 2.1 の処理構成図)まで作られなくならないようにする。
+    //      3.1 の画面配置図(screen_structure)が作れなかったときは、docx が同じ配置の ASCII 図を代替に出す。
     try {
         python('add_diagrams_to_intermediate.py', [feature]);
         for (const id of ids) {
             const base = path.join(diagrams, feature + '_' + id);
-            python('build_generic_diagram_svg.py', [feature, id]);
-            python('extract_svg.py', [base + '.html', base + '.svg']);
-            python('svg_to_png.py', [base + '.svg', base + '.png', '1400']);
-            made.push(id);
+            try {
+                python('build_generic_diagram_svg.py', [feature, id]);
+                python('extract_svg.py', [base + '.html', base + '.svg']);
+                python('svg_to_png.py', [base + '.svg', base + '.png', '1400']);
+                made.push(id);
+            } catch (error) {
+                fs.appendFileSync(logPath, '[WARN] 構成図を作れなかった(代替表示で続行): ' + id + ' ' + error.message + '\n');
+            }
         }
     } catch (error) {
         fs.appendFileSync(logPath, '[WARN] 構成図を作れなかった(代替表示で続行): ' + error.message + '\n');
