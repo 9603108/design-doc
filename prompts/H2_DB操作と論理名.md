@@ -4,7 +4,7 @@
 - `{機能名}_backend_draft.json` の `apis.<action>.db_operations[]`(id・from・columns・ctes・subqueries・aggregate_units)。columns は SELECT 句の全列の骨組みで、
   1列ごとに alias(別名)・expression(元の式)・table / column(元の表と列)・logical_name(論理名の候補)・logical_name_source(候補の出所)・kind(column か alias_only)・real_column・alias_name・source_columns を持つ
 - バックエンドのソースの SQL、DDL(あれば)、スキル直下の `05_DB操作.md` の構造化表の節、スキル直下の `10_論理名変換.md`(絶対パスは依頼文の【パス】に書いてある)
-  - MAUI の場合は、SQL を FTP の要求・応答ファイルの写しとして読む
+  - MAUI の場合は、SQL を FTP の要求・応答ファイルの写しとして読む。`{機能名}_backend_draft.json` は無いので、代わりに `{機能名}_maui_draft.json` の `db_operations[]`(api_endpoint の action・trigger_events・call_sites・request_fields・response_fields)を骨組みにし、`prompts/_MAUI.md` の「2. FTP 交換の写し方」に従う。列の骨組みの決まり(全列を省かない・logical_names と dataset の字面をそろえる)は、要求項目と応答列に読み替える。SQL に無い列は書かない
 
 ## 列の骨組みは1列も省かない
 - 下書きの columns は**全部** dataset に書く(columns が 63 列なら dataset も 63 行)。「ソースに根拠が無い」「画面に出ない」を理由に省かない
