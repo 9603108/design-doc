@@ -2695,10 +2695,13 @@ function sec5Ref(key) {
 function sectionProcesses(data, maps) {
   const nonEmpty = a => Array.isArray(a) && a.length > 0;
   const db = dbOperationsSectionState(data.db_operations, data);
+  // MAUI の設計書では、5.3 バリデーション・5.4 計算式・5.5 共通ロジックを 0 件でも章として出し、「（該当なし）」と明記する(emptyCatalogSection)。
+  // 番号も固定。MAUI 以外(React など)は従来どおり、データの無い章を出さない(tests/maui_design_test.js が既存の出力との同一を検査する)。
+  const showEmpty = !!(data.meta && data.meta.source_kind === 'maui');
   const has = {
-    validation: nonEmpty(data.validations),
-    calculation: nonEmpty(data.calculations),
-    common_logic: nonEmpty(data.common_logic),
+    validation: showEmpty || nonEmpty(data.validations),
+    calculation: showEmpty || nonEmpty(data.calculations),
+    common_logic: showEmpty || nonEmpty(data.common_logic),
     db_operation: db.hasDbContent || db.hasDataFlow,
     logging: nonEmpty(data.common_logging_processes)
   };
@@ -2718,10 +2721,10 @@ function sectionProcesses(data, maps) {
   // §6.2 バックエンド処理
   blocks.push(...sectionBackendProcesses(data.backend_processes, maps, { prefix: '5.2' }));
   // §5.3 以降のカタログ章(VL/CA/CL/DB/LG)。採番は sectionProcesses 冒頭で SEC5 に入れたもの(出す章だけで連番)
-  if (SEC5.validation) blocks.push(...sectionValidations(data.validations, { prefix: SEC5.validation, level: 'h3' }));
+  if (SEC5.validation) blocks.push(...sectionValidations(data.validations, { prefix: SEC5.validation, level: 'h3', emptyNote: showEmpty }));
   // B1: derivation_chain 図埋め込みのため data.diagrams を opts 経由で渡す
-  if (SEC5.calculation) blocks.push(...sectionCalculations(data.calculations, { prefix: SEC5.calculation, level: 'h3', diagrams: data.diagrams }));
-  if (SEC5.common_logic) blocks.push(...sectionCommonLogic(data.common_logic, { prefix: SEC5.common_logic, level: 'h3', diagrams: data.diagrams }));
+  if (SEC5.calculation) blocks.push(...sectionCalculations(data.calculations, { prefix: SEC5.calculation, level: 'h3', diagrams: data.diagrams, emptyNote: showEmpty }));
+  if (SEC5.common_logic) blocks.push(...sectionCommonLogic(data.common_logic, { prefix: SEC5.common_logic, level: 'h3', diagrams: data.diagrams, emptyNote: showEmpty }));
   // DB 操作（v51 復活、SQL 構造化表で出力）
   if (SEC5.db_operation) blocks.push(...sectionDbOperations(data.db_operations, maps, data, { prefix: SEC5.db_operation, level: 'h3' }));
   // 観測点ログ処理（共通） — [LG1]-[LG8] + サブ [LG4-a]-[LG4-f]
@@ -2947,7 +2950,9 @@ function mapKindToLabel(kind) {
     logging_call: 'ログ呼出',
     // round13 W10: 説明文の種別 note（W9 が migrate_v17_to_v18 で入れる）を業務担当者向けに「補足」と表示する。
     //      種別を決める側は W9。ここはラベルの対応だけを持つ（表の形・他の種別の表示は変えない）。
-    note: '補足'
+    note: '補足',
+    // MAUI の機械生成(compose_maui_design.py)が分岐以外の手順に付ける種別。英語のまま文書に出さない
+    process: '処理'
   };
   // fallback-ok: 未知の kind は生の値を返す既存の挙動。表示の欠落を防ぐため変えない
   return map[kind] || kind || '—';
@@ -3079,6 +3084,14 @@ function sectionEventProcesses(eventProcesses, events) {
  * v17: §6 処理詳細 配下のサブセクションとして組み込めるよう、prefix / level を引数化。
  *      デフォルト（prefix='8', level='h2'）は旧バージョン互換、§6 配下版は (prefix='6.8', level='h3') で呼ぶ。
  */
+// WHY: 5.3 バリデーション・5.4 計算式・5.5 共通ロジックは、該当が無いときも見出しを出し「（該当なし）」と明記する。
+//      該当しない項目は明記して空白を禁じる決まり(16_docx出力ハンドオフ §3)。呼出元 sectionProcesses が opts.emptyNote を渡す。
+function emptyCatalogSection(opts, title) {
+  if (!opts.emptyNote) return [];
+  const { prefix, level = 'h2' } = opts;
+  return [level === 'h3' ? h3(`${prefix} ${title}`) : h2(`${prefix}. ${title}`), p('（該当なし）')];
+}
+
 function sectionValidations(validations, opts = {}) {
   // 目的: §6.3 / §6.8 でバリデーションルール一覧を 5 列表（No / 対象項目 / ルール / 適用条件 / メッセージID）で出力する。
   // 意味合い: 業務担当者が「どの画面項目に、どんなルールが、いつ適用され、どのメッセージで弾かれるか」を 1 行で読み取れる形にする。
@@ -3086,7 +3099,7 @@ function sectionValidations(validations, opts = {}) {
   // 接続情報: 入力 = data.validations / 出力 = h3 or h2 + 表
   //           中間 JSON 仕様 = 15_中間JSONスキーマ.md「validations[]」セクション
   const { prefix = '8', level = 'h2' } = opts;
-  if (!validations || validations.length === 0) return [];
+  if (!validations || validations.length === 0) return emptyCatalogSection(opts, 'バリデーション');
   // v50.5: 中間 JSON 実キーに整合。field=対象項目、rule=チェックルール（形式・必須・マスタ照合等の複合）、applied_when=適用タイミング・拒否時挙動。
   //         旧体系の check_type / format / content は中間 JSON に存在しなかったため全件空白で表示されていた（再発防止: A1 修正）
   // v51 §19 1 文 1 概念ルール: rule / applied_when に details 配列があれば bullet 描画
@@ -3253,7 +3266,7 @@ function sectionCalculations(calculations, opts = {}) {
   //             先頭セグメントを使い、§5配下のサブ章（5.4/5.5）で連番を共有する（16_docx出力ハンドオフ.md §23 準拠）。
   const { prefix = '10', level = 'h2', diagrams = [] } = opts;
   const chapterNo = String(prefix).split('.')[0];
-  if (!calculations || calculations.length === 0) return [];
+  if (!calculations || calculations.length === 0) return emptyCatalogSection(opts, '計算式');
   const topHeading = level === 'h3' ? h3(`${prefix} 計算式`) : h2(`${prefix}. 計算式`);
   // A2（2026-07-18）: 見出しに [CA#] ID を含めていなかったバグを修正（verify_docx_layout.py が
   // 「anchor='CA1' に対応する Bookmark が存在しない」で検出。FR/BE/CL は既に ID 込みだった）。
@@ -3979,7 +3992,7 @@ function sectionCommonLogic(commonLogic, opts = {}) {
   // B1（2026-07-19）: opts.diagrams / chapterNo は derivation_chain 図埋め込み用。sectionCalculations 側と同じ設計。
   const { prefix = '5.5', level = 'h2', diagrams = [] } = opts;
   const chapterNo = String(prefix).split('.')[0];
-  if (!commonLogic || commonLogic.length === 0) return [];
+  if (!commonLogic || commonLogic.length === 0) return emptyCatalogSection(opts, '共通ビジネスロジック');
 
   // §5.5 トップ見出し: level='h2' なら "5.5. 共通ビジネスロジック"、'h3' なら "5.5 共通ビジネスロジック"
   // 意味合い: 章番号体系は v51 §1 で §5.5 が CL カテゴリと固定。呼出元から prefix='5.5' で受ける
@@ -4367,8 +4380,10 @@ function main() {
     const pending = (data.maui_review && data.maui_review.pending) || [];
     if (pending.length > 0) {
       children.push(h2('未確定の点'));
-      const rows = pending.map(row => [row.id, row.question, mauiSourceNote(row.src)]);
-      children.push(buildTable(['確認番号', '確認事項', '根拠'], rows, [3, 7, 6]));
+      // WHY: 確認項目の id(20桁のハッシュ)は読者に意味がないので表に出さない(unresolved.json に残る)。
+      //      compose_maui_design.py が項目番号と項目名つきの target・display を付ける。
+      const rows = pending.map(row => [row.target || '', row.display || row.question, mauiSourceNote(row.src)]);
+      children.push(buildTable(['項目・処理', '確認事項', '根拠'], rows, [3, 7, 6]));
     }
   }
   children.push(...sectionIdIndex(data));

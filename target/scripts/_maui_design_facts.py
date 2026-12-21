@@ -5,7 +5,8 @@ from hashlib import sha256
 from pathlib import Path
 from xml.parsers import expat
 
-from extract_maui_draft import body_end, find_methods, load_cs_units, method_candidates
+from extract_maui_draft import body_end, command_name, find_methods, load_cs_units, method_candidates
+from maui_xaml_scan import is_event_attr
 
 
 XAML_NS = "http://schemas.microsoft.com/winfx/2009/xaml"
@@ -150,12 +151,30 @@ def xaml_layout(page):
                                 for span in ("Grid.RowSpan", "Grid.ColumnSpan"))):
                     label = literal(cattrs["Text"])
                     label_src = ref(page, caption["line"])
+        heading_node = None
         if kind in ENTRY_TYPES and not label and node["parent"]:
             siblings = node["parent"]["children"]
-            labels = [display(s) for s in siblings if s["kind"] == "Label" and display(s)
-                      and s["attrs"].get("Grid.Row", "0") == attrs.get("Grid.Row", "0")]
-            if len(labels) == 1:
-                label = labels[0]
+            headings = [s for s in siblings if s["kind"] == "Label" and display(s)
+                        and s["attrs"].get("Grid.Row", "0") == attrs.get("Grid.Row", "0")]
+            if len(headings) == 1:
+                label = display(headings[0])
+                heading_node = headings[0]
+        # WHY: x:Name の無いスワイプ・行タップの項目は、操作の向きを項目名にする(名前が無いと論理名未定になるため)
+        if not label and kind == "SwipeGestureRecognizer" and attrs.get("Direction") in ("Up", "Down"):
+            label = {"Up": "上スワイプ", "Down": "下スワイプ"}[attrs["Direction"]]
+        if not label and kind == "TapGestureRecognizer":
+            label = "行タップ"
+        # 項目に結べる操作の名前(Command・イベントのハンドラ)。events との突き合わせに使う
+        handlers = []
+        for key, value in attrs.items():
+            short = key.rsplit(" ", 1)[-1].rsplit(".", 1)[-1]
+            if short in ("Command", "ReturnCommand", "ActivateCommand"):
+                handlers.append(command_name(value))
+            elif is_event_attr(short):
+                handlers.append(value)
+        next_field = next((re.search(r"Reference\s+(?:Name=)?(\w+)", value) for key, value in attrs.items()
+                           if key.rsplit(" ", 1)[-1].endswith("NextField")), None)
+        string_format = re.search(r"StringFormat=(?:'([^']*)'|([^,}]+))", " ".join(attrs.values()))
         ancestor = node
         placement = []
         while ancestor:
@@ -170,7 +189,14 @@ def xaml_layout(page):
                              if binding_path(attrs.get(k))), ""),
             "placement": placement, "command": attrs.get("Command") or attrs.get("ReturnCommand"),
             "readonly": attrs.get("IsReadOnly", "").lower() == "true",
+            "readonly_dynamic": attrs.get("IsReadOnly", "").startswith("{"),
             "max_length": attrs.get("MaxLength", ""),
+            "keyboard": attrs.get("Keyboard", ""), "placeholder": literal(attrs.get("Placeholder")),
+            "format": literal(attrs.get("Format")) or (string_format and (string_format[1] or string_format[2]).strip()) or "",
+            "direction": attrs.get("Direction", ""), "handlers": [h for h in handlers if h],
+            "next_field": next_field[1] if next_field else "", "heading_for": None, "tap_disabled": False,
+            "bar_keys": [],
+            "_node": node, "_heading_node": heading_node,
             "active": state(node, "IsEnabled", "活性", "非活性"),
             "visible": state(node, "IsVisible", "表示", "非表示"),
             "src": ref(page, node["line"]) + label_src,
@@ -180,8 +206,19 @@ def xaml_layout(page):
             for key, value in attrs.items():
                 if not re.fullmatch(r"F\d+Text", key) or not literal(value):
                     continue
+                bar["bar_keys"].append((key[:-4], literal(value)))
                 items.append({**bar,
-                    "kind": "Button", "name": key[:-4], "label": literal(value), "text": literal(value)})
+                    "kind": "Button", "name": key[:-4], "label": literal(value), "text": literal(value),
+                    "bar_keys": [], "handlers": [], "_node": None, "_heading_node": None,
+                    "tap_disabled": attrs.get(f"{key[:-4]}IsTapEnabled", "").lower() == "false"})
+    # 入力欄と見出しの対応(見出しの側に、どの入力欄の見出しかを持たせる)。物としての XML ノードはここで捨てる
+    by_node = {id(f["_node"]): i for i, f in enumerate(items) if f["_node"] is not None}
+    for index, fact in enumerate(items):
+        heading = by_node.get(id(fact["_heading_node"])) if fact["_heading_node"] is not None else None
+        if heading is not None:
+            items[heading]["heading_for"] = index
+    for fact in items:
+        del fact["_node"], fact["_heading_node"]
     return title, items
 
 

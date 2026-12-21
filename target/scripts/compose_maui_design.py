@@ -53,6 +53,17 @@ class Review:
         entry["answer"] = answer.strip()
         return entry["answer"]
 
+    def recall(self, key, evidence):
+        """以前の版が「論理名」として尋ねた欄の回答を、残っているときだけ返す(尋ね直さない)。
+
+        WHY: 項目に結べるようになった操作の名称は、今は項目名で足りる。ただし回答済みの欄を黙って捨てると
+        「未確認項目以外への回答」で計算が止まるため、回答がある欄だけ確認済みとして登録して使う。
+        """
+        entry = {"question": "画面や業務で使う論理名", "evidence": evidence, "choices": []}
+        if digest([key, entry])[:20] not in self.answers:
+            return ""
+        return self.decide(key, entry["question"], evidence)
+
     def name(self, key, term, label, evidence):
         if label:
             return label
@@ -77,18 +88,37 @@ AREA_BY_KIND = {"AppHeader": ("ヘッダエリア", "画面上端の題名の帯
                 "AppActionBar": ("操作キーエリア", "画面下端の操作キーの帯")}
 
 
-def _area_name(number, members, review):
-    """領域の論理名と説明を返す。部品の種別で決まる領域は機械で、それ以外は確認項目(回答が無い間は仮名)。"""
+def _machine_area_name(members):
+    """領域に置く部品の種類から、仮の領域名を機械で決める。一覧があれば明細、入力欄があれば入力項目、操作の部品だけなら操作、それ以外は表示項目。"""
+    kinds = {f["kind"] for f in members}
+    if kinds & {"CollectionView", "ListView"}:
+        return "明細エリア"
+    if any(f["kind"] in ENTRY_TYPES and not f["readonly"] for f in members):
+        return "入力項目エリア"
+    if kinds & {"Button", "ImageButton", "SwipeGestureRecognizer", "TapGestureRecognizer"}:
+        return "操作エリア"
+    return "表示項目エリア"
+
+
+def _area_name(number, members, review, used=()):
+    """領域の論理名と説明を返す。部品の種別で決まる領域は機械で、それ以外は確認項目(回答が無い間は、部品の種類から付けた仮の領域名)。
+
+    WHY: 仮の領域名が他の領域と重なると、トリガーの表(領域名で振り分ける)が混ざるため、重なったら連番を付ける。
+    """
     for kind, (name, description) in AREA_BY_KIND.items():
         part = next((f for f in members if f["kind"] == kind), None)
         # 操作キーの帯は、帯そのものと、帯から展開したキーのボタン(src が帯と同じ)だけで成り立つ領域に限る
         if part and all(f["kind"] == kind or f["src"] == part["src"] for f in members):
             return name, description
     first = members[0]
+    fallback = machine = _machine_area_name(members)
+    suffix = 2
+    while fallback in used:
+        fallback, suffix = f"{machine}{suffix}", suffix + 1
     name = review.decide(f"AR{number}.area_name", "画面エリアの論理名",
                          {"src": first["src"], "element": first["name"] or first["kind"]},
-                         fallback=f"画面領域{number}")
-    return name, "画面上の配置領域"
+                         fallback=fallback)
+    return name, f"{name}。項目{len(members)}件"
 
 
 def _display_width(text):
@@ -135,6 +165,94 @@ def _ascii_diagram(layout, inner=44, max_lines=3):
     return "\n".join(rows)
 
 
+# 入力欄の種類から型を決める表。辞書の型は 16_docx出力ハンドオフ §9「データ型」(string / number / boolean / date など)。
+# 選択(Picker)は選んだ値が文字列なので string。種別の列にコンボボックスと出る。
+DATA_TYPE_BY_KIND = {"Entry": "string", "AppEntry": "string", "Editor": "string", "SearchBar": "string",
+                     "Picker": "string", "DatePicker": "date", "Switch": "boolean", "CheckBox": "boolean",
+                     "Label": "string", "AppHeader": "string", "CollectionView": "array", "ListView": "array"}
+# 日付の書式見本(yyyy/MM/dd など)と読める Placeholder
+DATE_PICTURE = re.compile(r"[yMd]{1,4}([/.\-][yMd]{1,4}){2}")
+
+
+def _typing(fact):
+    """項目の型・フォーマット・サイズを XAML の事実から決める(根拠が無い欄は「-」)。
+
+    根拠: 部品の種類、Keyboard=Numeric(数値)、MaxLength(サイズ)、DatePicker の Format、Placeholder が日付の書式見本、
+    Binding の StringFormat。戻り: (data_type, format, length)。
+    """
+    kind = fact["kind"]
+    data_type = DATA_TYPE_BY_KIND.get(kind, "-")
+    fmt = fact["format"] or "-"
+    if kind in ENTRY_TYPES and fact["keyboard"] == "Numeric":
+        data_type = "number"
+    if kind in ENTRY_TYPES and DATE_PICTURE.fullmatch(fact["placeholder"]):
+        data_type, fmt = "date", fact["placeholder"]
+    if kind == "Label" and fact["format"]:
+        data_type = "date" if re.search(r"y{2,4}|HH|mm", fmt) else "number" if re.search(r"[N0#]", fmt) else data_type
+    length = fact["max_length"] if fact["max_length"].isdigit() and kind in ENTRY_TYPES else "-"
+    return data_type, fmt, length
+
+
+def _example(fact):
+    """例示値。入力欄だけ、Placeholder か初期値(固定の Text)に根拠があるときに書く。これ以外は「-」(ラベル・ボタンの項目名を写さない)。"""
+    if fact["kind"] in ENTRY_TYPES and not fact["readonly"]:
+        return fact["placeholder"] or fact["text"] or "-"
+    return "-"
+
+
+def _noun(fact):
+    return "ボタン" if fact["kind"] in ("Button", "ImageButton") else "入力欄" if fact["kind"] in ENTRY_TYPES and not fact["readonly"] else "表示欄"
+
+
+def _remark(fact, index, names, facts):
+    """備考の文を XAML と Command から確かめられる事実だけで作る(推測しない)。
+
+    動的な振る舞い(押下時・遷移など)は備考に書かない決まり(16_docx出力ハンドオフ §18)。
+    「Enter で進む先」は XAML に書かれた移動先の指定を、項目の配置の事実として書く。
+    """
+    name, kind = names[index], fact["kind"]
+    if kind == "AppHeader":
+        return "画面上端に出る題名。"
+    if kind == "AppActionBar":
+        keys = "・".join(f"{key}({label})" for key, label in fact["bar_keys"])
+        return "画面下端に並ぶ操作キーの帯。" + (f"キーは{keys}。" if keys else "")
+    if kind in ("Button", "ImageButton"):
+        if re.fullmatch(r"F\d+", fact["name"] or ""):
+            return f"操作キー{fact['name']}に割り当てたボタン。" + ("画面のタップでは使えず、キーだけで使う。" if fact["tap_disabled"] else "")
+        return f"{name}のボタン。"
+    if kind == "SwipeGestureRecognizer":
+        return f"画面の{name}を受ける領域。" if fact["direction"] in ("Up", "Down") else ""
+    if kind == "TapGestureRecognizer":
+        return "一覧の行のタップを受ける領域。"
+    if kind in ENTRY_TYPES:
+        if fact["readonly"]:
+            return f"{name}の表示欄。読み取り専用。"
+        parts = [f"{name}の入力欄。"]
+        if fact["keyboard"] == "Numeric":
+            parts.append("数字キーボードで入力する。")
+        if fact["max_length"].isdigit():
+            parts.append(f"最大{fact['max_length']}{'桁' if fact['keyboard'] == 'Numeric' else '文字'}。")
+        if fact["readonly_dynamic"]:
+            parts.append("状態により読み取り専用になる。")
+        target = next((i for i, f in enumerate(facts) if fact["next_field"] and f["name"] == fact["next_field"]), None)
+        if target is not None and names[target] != "論理名未定":
+            parts.append(f"Enter キーで{names[target]}の{_noun(facts[target])}へ進む。")
+        return "".join(parts)
+    if kind == "Label":
+        if fact["heading_for"] is not None:
+            target = facts[fact["heading_for"]]
+            return f"{names[fact['heading_for']]}の{_noun(target)}の見出し。"
+        return "画面に固定で表示する文言。" if fact["text"] else "実行時の値を表示する項目。"
+    if kind in ("CollectionView", "ListView"):
+        return "一覧を表示する領域。"
+    return ""
+
+
+def _wants_remark_question(fact):
+    """動作の補足の確認項目を作る項目: 入力欄(読み取り専用を除く)・ボタン・F キーの帯。見出しだけのラベルには作らない。"""
+    return fact["kind"] in ("Button", "ImageButton", "AppActionBar") or (fact["kind"] in ENTRY_TYPES and not fact["readonly"])
+
+
 def layout_data(facts, review):
     groups = {}
     for fact in facts:
@@ -144,7 +262,7 @@ def layout_data(facts, review):
     items, initializations = [], []
     for group, members in groups.items():
         number = len(areas) + 1
-        name, description = _area_name(number, members, review)
+        name, description = _area_name(number, members, review, {a["area_name"] for a in areas.values()})
         areas[group] = {"area_no": f"AR{number}", "area_name": name, "screen_no": str(number),
                         "description": description, "src": members[0]["src"]}
     for fact in facts:
@@ -170,20 +288,33 @@ def layout_data(facts, review):
             initial = "Blank"
         kinds = {"Editor": "TextArea", "Picker": "ComboBox", "DatePicker": "Calendar",
                  "Switch": "Checkbox", "CheckBox": "Checkbox", "Button": "Button",
-                 "ImageButton": "Button", "CollectionView": "Grid", "ListView": "Grid"}
+                 "ImageButton": "Button", "CollectionView": "Grid", "ListView": "Grid",
+                 # ジェスチャを受ける領域は、辞書(15_中間JSONスキーマ)の種別のうち Grid を使う(旧の設計書も Grid)
+                 "SwipeGestureRecognizer": "Grid", "TapGestureRecognizer": "Grid"}
         kind = kinds.get(fact["kind"], "Input" if fact["kind"] in ENTRY_TYPES else "Label")
         if fact["readonly"] and fact["kind"] in ENTRY_TYPES:
             kind = "Label"
+        data_type, fmt, length = _typing(fact)
         items.append({
             **evidence, "no": item_id, "item_name": name, "item_type": kind, "area_ref": area["area_no"],
             "screen_no": area["screen_no"], "initial_active": active, "initial_visible": visible,
-            "remarks": "読み取り専用" if fact["readonly"] else "",
-            "example": fact["text"], "binding_name": binding or "",
+            "remarks": "", "data_type": data_type, "format": fmt, "length": length,
+            "example": _example(fact), "binding_name": binding or "",
         })
         initializations.append({"no": item_id, "screen_no": area["screen_no"], "item_name": name,
                                 "active": active, "visible": visible, "initial_value": initial, "src": fact["src"]})
+    # 備考: 機械で書ける事実の文に、動作の補足(確認項目への回答)を後ろへ足す。見出しだけのラベルには確認項目を作らない。
+    # 注意: すべての項目名が決まってから書く(入力欄の「Enter で進む先」が後ろの項目を指すため)
+    names = [item["item_name"] for item in items]
+    for index, (item, fact) in enumerate(zip(items, facts)):
+        text = _remark(fact, index, names, facts)
+        if _wants_remark_question(fact):
+            answer = review.decide(item["no"] + ".remarks", "項目の動作の補足(備考)", {"src": fact["src"], "binding": fact["binding"], "element": fact["name"] or fact["kind"]}, fallback="")
+            if answer:
+                text += answer if answer.endswith("。") else answer + "。"
+        item["remarks"] = text or "-"
     if not areas:
-        areas[("", "")] = {"area_no": "AR1", "area_name": "画面領域1", "screen_no": "1", "description": "画面全体"}
+        areas[("", "")] = {"area_no": "AR1", "area_name": "表示項目エリア", "screen_no": "1", "description": "画面全体"}
     layout = {"areas": list(areas.values()), "items": items}
     layout["diagram_ascii"] = _ascii_diagram(layout)
     return layout, initializations
@@ -303,7 +434,26 @@ def ftp_naming(page, hashes):
     return result
 
 
-def process_rows(draft, implementation, layout, screen_name, apis, backends, review, source_paths, uploads):
+def _event_item(event, items, facts):
+    """イベントの操作(Command・イベントのハンドラ・F キー)に対応する画面項目を返す。無ければ None。
+
+    WHY: XAML から出たイベントは、要素の Command 名・ハンドラ名で項目と突き合わせる(x:Name が無いスワイプ・行タップも結ぶ)。
+    同じハンドラが複数の要素にあるときは、イベントの行より前にある要素のうち一番近いもの。
+    F キーのイベントは、キー名(ui_label)を名前に持つボタン。
+    """
+    source = event["source"]
+    if source["file"].endswith(".xaml") and source["handler"]:
+        hits = [i for i, f in enumerate(facts) if source["handler"] in f["handlers"]]
+        before = [i for i in hits if facts[i]["src"] and facts[i]["src"][0]["line_start"] <= (source["line"] or 0)]
+        picked = before[-1] if before else hits[0] if hits else None
+        return items[picked] if picked is not None else None
+    if re.fullmatch(r"F\d+", event["ui_label"] or ""):
+        return next((item for item, f in zip(items, facts)
+                     if f["kind"] == "Button" and f["name"] == event["ui_label"]), None)
+    return None
+
+
+def process_rows(draft, implementation, layout, screen_name, apis, backends, review, source_paths, uploads, facts):
     events, fronts, details, groups = [], [], [], {}
     ops = {api["action"]: api for api in apis}
     captions = {"branch": "条件で処理を分ける", "exit": "処理を終了する",
@@ -315,29 +465,41 @@ def process_rows(draft, implementation, layout, screen_name, apis, backends, rev
         event_src = ref(source_paths.get(source["file"], source["file"]), source["line"])
         implementation_row = implementation.get(code, {})
         evidence = {"src": event_src + implementation_row.get("src", []), "handler": source["handler"]}
-        item = next((item for item in layout["items"] if event["ui_label"]
-                     and item["element"] == event["ui_label"]), None)
+        legacy_item = next((item for item in layout["items"] if event["ui_label"]
+                            and item["element"] == event["ui_label"]), None)
+        item = legacy_item or _event_item(event, layout["items"], facts)
         is_initial = code == "EV00"
         group_name = "画面表示時" if is_initial else "画面操作"
         group_kind = "auto" if is_initial else "screen_operation"
         group = groups.setdefault(group_kind, {"kind": group_kind, "category": group_name, "triggers": []})
         area = item["area_ref"] if item else layout["areas"][0]["area_no"]
         label = ""
-        if item:
+        if legacy_item:
             label = item["item_name"]
         elif not is_initial:
             literal_key = event["ui_label"] if re.fullmatch(r"F\d+|[.]", event["ui_label"] or "") else ""
-            label = f"{literal_key}キー" if literal_key else review.name(
-                event_id + ".label", event["ui_label"], "", evidence)
+            if literal_key:
+                label = f"{literal_key}キー"
+            elif item:
+                # 項目に結べる操作は項目名を使う。以前に「操作の名称」を回答済みなら、その回答を優先する
+                label = review.recall(event_id + ".label", evidence) or item["item_name"]
+            else:
+                label = review.name(event_id + ".label", event["ui_label"], "", evidence)
+        area_name = next(a["area_name"] for a in layout["areas"] if a["area_no"] == area)
+        # 発生場所の三つ目は、画面項目一覧の項目名の字面のまま書く決まり(verify_intermediate の権威語彙の検査)。
+        # 項目に結べない操作(キーだけの操作など)は領域までにする。
+        location = [screen_name] if is_initial else [screen_name, area_name] + ([item["item_name"]] if item else [])
         trigger = f"{screen_name}を表示する。" if is_initial else f"{screen_name}の[{item['no'] if item else area}]{label}で{action}する。"
         overview = f"{action}時の処理を実行する（{i}）"
         events.append({"event_code": code, "trigger": trigger, "action": action, "content": overview,
                        "classification": "サーバー(ファイル連携)" if code in uploads else event["classification"],
-                       "src": event_src})
+                       "location": location, "src": event_src})
         trigger_id = f"TR{i}"
+        # WHY: §4 の表は、発生場所(location)の二つ目の領域名で領域ごとの表に振り分け、三つ目以降を「項目」列として出す。
+        #      location と action が無いとどの領域にも属さず、表が1つも出ない(generate_docx.js sectionTriggerGroups)。
         group["triggers"].append({"trigger_no": trigger_id, "no": trigger_id, "event_ref": event_id,
-                                  "area_ref": area, "trigger": trigger, "description": trigger,
-                                  "front_refs": [front_id]})
+                                  "area_ref": area, "location": location, "action": "初期表示" if is_initial else action,
+                                  "trigger": trigger, "description": trigger, "front_refs": [front_id]})
         if item and not item.get("event_ref"):
             item["event_ref"] = event_id
         steps = []
@@ -434,6 +596,56 @@ def diagram_specs(screen_name, layout, events, fronts, backends):
     }
 
 
+# 「未確定の点」の表示用。確認項目の id(内部用、unresolved.json に残る)は表に出さず、項目番号と項目名つきの文にする。
+ITEM_FIELD_TEXT = {"item_name": "論理名", "active": "初期表示時の活性", "visible": "初期表示時の表示",
+                   "initial_value": "初期表示時の値", "remarks": "項目の動作の補足(備考)"}
+
+
+def review_rows(questions, layout, fronts, events, apis, screen_name):
+    """確認項目を『項目・処理』『確認事項』の文にして返す。戻り: {確認項目の id: (target, display)}。
+
+    WHY: 読者には 20桁の id や汎用文(画面や業務で使う論理名など)では、どの項目の何を答えるのかが通らない。
+    項目名が未定の項目は、部品の種類(操作キー帯など)で呼ぶ。x:Name などコード上の名前は本文に出さない。
+    """
+    items = {i["no"]: i for i in layout["items"]}
+    areas = {a["area_no"]: a for a in layout["areas"]}
+    front = {f["process_id"]: f for f in fronts}
+    api = {a["no"]: a for a in apis}
+    rows = {}
+    for q in questions:
+        key = q["field"]
+        target, display = "確認事項", q["question"]
+        if key == "screen_name":
+            target, display = "画面", "画面の論理名"
+        elif m := re.fullmatch(r"(IT\d+)\.(\w+)", key):
+            item = items.get(m[1], {})
+            name = item.get("item_name", "")
+            if name == "論理名未定":
+                name = {"AppActionBar": "操作キー帯", "AppHeader": "題名"}.get(item.get("element")) or {
+                    "Input": "入力欄", "TextArea": "入力欄", "Button": "ボタン", "Grid": "一覧・操作領域"}.get(
+                    item.get("item_type"), "表示項目")
+            target, display = "画面項目", f"{m[1]} {name}: {ITEM_FIELD_TEXT.get(m[2], q['question'])}"
+        elif m := re.fullmatch(r"(AR\d+)\.area_name", key):
+            target, display = "画面エリア", f"{m[1]} {areas.get(m[1], {}).get('area_name', '')}: エリアの論理名"
+        elif m := re.fullmatch(r"(FR\d+)\.step\.(\d+)", key):
+            proc = front.get(m[1], {})
+            step = next((s for s in proc.get("steps", []) if s.get("src") and s["src"][0]["line_start"] == int(m[2])), {})
+            target, display = "処理の手順", f"{m[1]} {proc.get('name', '')}{' ' + step['step_no'] if step else ''}: 手順の業務上の内容"
+        elif m := re.fullmatch(r"(FR\d+)\.details", key):
+            target, display = "処理の手順", f"{m[1]} {front.get(m[1], {}).get('name', '')}: 操作後に行う処理の内容"
+        elif m := re.fullmatch(r"EV(\d+)\.label", key):
+            target, display = "操作", f"EV{m[1]}: 操作する対象の名称"
+        elif m := re.fullmatch(r"(AP\d+)\.(\w+)(?:\.(\d+))?.*", key):
+            what = {"name": "連携の名称", "request": f"要求ファイル第{m[3]}項目の名称",
+                    "response": f"応答ファイル第{int(m[3] or 0) + 1}列の名称", "destination": "応答の反映先の名称",
+                    "upload": "結果送信を起動する操作"}.get(m[2], q["question"])
+            target, display = "ファイル連携", f"{m[1]} {api.get(m[1], {}).get('name', '')}: {what}"
+        elif key.startswith("extraction."):
+            target, display = "ソース解析", "画面の操作から追えない箇所の確認"
+        rows[q["id"]] = (target, display)
+    return rows
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("stage", choices=("prepare", "finish"))
@@ -502,7 +714,7 @@ def main():
     layout, initialization = layout_data(facts, review)
     apis, db_ops, backends = exchange_rows(draft, paths, layout, review, naming, uploads, unattached_uploads)
     events, details, fronts, groups = process_rows(
-        draft, implementation, layout, screen_name, apis, backends, review, paths, uploads)
+        draft, implementation, layout, screen_name, apis, backends, review, paths, uploads, facts)
     validations = [{"no": f"VL{i}", "field": item["item_name"], "rule": f"最大{fact['max_length']}文字",
                     "applied_when": "画面入力時", "kind": "入力長", "src": item["src"]}
                    for i, (item, fact) in enumerate(zip(layout["items"], facts), 1)
@@ -511,6 +723,7 @@ def main():
         review.decide(f"extraction.{i}", "未確定の操作または連携を確認する", {**unknown,
                       "src": ref(paths.get(unknown["file"], unknown["file"]), unknown["line"])})
     pending = review.export(directory)
+    shown = review_rows(pending, layout, fronts, events, apis, screen_name)
     parts, unknown = split_partials({"screen_layout": layout, "events": events, "event_processes": details,
                                      "validations_frontend": validations, "messages_backend": messages,
                                      "api_spec": apis, "db_operations": db_ops})
@@ -531,11 +744,17 @@ def main():
                                      "path": (Path(file).relative_to(Path(args.page).parent.parent).as_posix()
                                               if Path(file).is_relative_to(Path(args.page).parent.parent) else Path(file).name),
                                      "description": "画面定義" if file.endswith(".xaml") else "画面の実装"}
-                                    for file in draft["source_files"]],
+                                    for file in draft["source_files"]]
+                                   # WHY: 画面が使う Services のファイル(extract_maui_draft が related_files に集める)。解析の入力ではないので入力ハッシュには入れない。
+                                   + [{"file": Path(file).name, "kind": "cs",
+                                       "path": Path(file).relative_to(Path(args.page).parent.parent).as_posix(),
+                                       "description": "画面が使う部品"}
+                                      for file in draft.get("related_files", [])],
                  "screen_name": screen_name, "source_kind": "maui"},
         "sections": {"initialization": {"overview": events[0]["content"], "items": initialization},
                      "trigger_groups": groups, "front_processes": fronts, "backend_processes": list(backends.values()),
                      "maui_review": {"pending": [{"id": q["id"], "question": q["question"],
+                                                  "target": shown[q["id"]][0], "display": shown[q["id"]][1],
                                                   "src": q["evidence"].get("src", [])} for q in pending],
                                      "accepted": [{"question": q["question"], "answer": q["answer"],
                                                    "src": q["evidence"].get("src", [])}

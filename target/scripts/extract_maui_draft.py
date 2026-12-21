@@ -912,6 +912,54 @@ def page_sources(xaml_path):
     return srcs
 
 
+def service_files(srcs):
+    """画面が使う Services のファイル(絶対パス、名前順)を返す。1.1 のファイル一覧に出すためのもので、解析の入力ではない。
+
+    WHY: 画面の C#(code-behind とその ViewModel)が名前で使う型のうち、Services/ に同名のファイルがあるものを集める。
+    使う型がインターフェースなら、それを実装するクラスのファイルも足す(実際に動くのは実装側のため)。
+    ViewModel の基底クラス(全画面で共通)の中身は、画面ごとの利用ではないので数えない。
+    入力ハッシュに入れないため read_input は使わない(Services の変更で回答の入力ハッシュが変わらないようにする)。
+    呼出元: run_one()。
+    """
+    xaml = next((s for s in srcs if s.lower().endswith(".xaml")), None)
+    services = Path(xaml).parent.parent / "Services" if xaml else None
+    if not services or not services.is_dir():
+        return []
+    by_name = {p.stem: p for p in services.glob("*.cs")}
+    strip = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|"(?:[^"\\\n]|\\.)*"')
+    used, seen_vm = {}, False
+    own = {Path(xaml).stem}
+    for s in srcs:
+        if not s.lower().endswith(".cs"):
+            continue
+        if f"{os.sep}ViewModels{os.sep}" in s:
+            if seen_vm:
+                continue
+            seen_vm = True
+            own.add(Path(s).stem)
+        text = strip.sub(" ", Path(s).read_text(encoding="utf-8-sig"))
+        for name in dict.fromkeys(re.findall(r"\b[A-Za-z_]\w*\b", text)):
+            if name in by_name:
+                used[name] = by_name[name]
+    texts = {name: strip.sub(" ", path.read_text(encoding="utf-8-sig")) for name, path in by_name.items()}
+    # この画面を開く側(Services のモーダル表示など)も、画面と一組の部品として足す
+    for name, text in texts.items():
+        if any(re.search(rf"\b{re.escape(o)}\b", text) for o in own):
+            used[name] = by_name[name]
+    for iface in [n for n in used if re.fullmatch(r"I[A-Z]\w*", n)]:
+        decl = re.compile(rf"\bclass\s+\w+[^{{;]*:[^{{]*\b{iface}\b")
+        for name in by_name:
+            if name not in used and decl.search(texts[name]):
+                used[name] = by_name[name]
+    # 実装クラスが実装するインターフェースのファイルも足す
+    for name in list(used):
+        for iface in re.findall(r"\bclass\s+\w+[^{;]*:\s*([^{]*)", texts[name]):
+            for base in re.findall(r"\bI[A-Z]\w*\b", iface):
+                if base in by_name:
+                    used[base] = by_name[base]
+    return sorted(str(p.resolve()) for p in used.values())
+
+
 def run_one(screen, srcs, out_path, *, discover=False, config=None):
     """1画面を解析し、下書きを out_path に書く。戻りは (events の件数, unresolved の件数)。
 
@@ -931,6 +979,7 @@ def run_one(screen, srcs, out_path, *, discover=False, config=None):
         out = assemble(rows)
         out["unresolved"] = unresolved
         out["source_files"] = srcs
+        out["related_files"] = service_files(srcs)
         out["input_hashes"] = {str(path): sha256(data).hexdigest() for path, data in sorted(inputs.items())}
     finally:
         _inputs.reset(token)
