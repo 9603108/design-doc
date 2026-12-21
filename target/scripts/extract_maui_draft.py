@@ -673,9 +673,13 @@ def build_rows(screen, xaml_files, units):
     戻り値: (rows, unresolved)。rows の各要素は code・trigger・action・ui_label・file・line・handler・flows。
     動作の語は ACTION_BY_ATTR、表示名は display。
     """
-    init_found = bool(find_methods(units, INIT_HANDLER))
+    # WHY: 初期表示の出典を OnAppearing の定義行で残す。出典が空のままだと assemble で src が [] になるため。
+    # 接続: run_one() から呼ばれ、assemble() が rows の file・line を読んで events と event_processes の src を作る。
+    hits = find_methods(units, INIT_HANDLER)
+    init_found = bool(hits)
     rows = [{"code": "EV00", "trigger": f"{screen}の初期表示時", "action": "初期表示", "ui_label": "",
-             "file": "", "line": 0, "handler": INIT_HANDLER if init_found else None,
+             "file": hits[0][0]["file"] if hits else "", "line": hits[0][1]["line"] if hits else 0,
+             "handler": INIT_HANDLER if init_found else None,
              "flows": flows_of(units, INIT_HANDLER) or []}]
     unresolved = []
     # WHY: 初期表示の流れの注記も unresolved に出し、黙って落とさない(XAML・F キーの行も同じ形で出す)
