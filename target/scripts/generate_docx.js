@@ -1509,6 +1509,8 @@ function sectionScreenLayout(sl, data) {
   const diagram = ((data && data.diagrams) || []).find(d => d && d.id === 'screen_structure');
   let svgEmbedded = false;
   // 接続情報: SVG ではなく PNG 経由で埋め込む（Wordバージョン互換性問題の対処、svg_to_png.py で生成）
+  // 配置の図（ascii = screen_layout.diagram_ascii）を先に出し、論理エリア図（PNG）をその後に続けて出す。配置と論理エリアは別の図なので両方を載せる。
+  result.push(...asciiBlock(ascii));
   if (diagram && diagram.png_path && fs.existsSync(diagram.png_path)) {
     try {
       // A3（2026-07-19）: 図番号を先に採番し、図の直前に参照文を入れる。
@@ -1543,9 +1545,6 @@ function sectionScreenLayout(sl, data) {
     } catch (e) {
       console.warn(`[warn] 画面構成図SVG埋め込み失敗 (${diagram.png_path}): ${e.message}. ASCIIフォールバック`);
     }
-  }
-  if (!svgEmbedded) {
-    result.push(...asciiBlock(ascii));
   }
 
   // v20: §4.2 画面エリア一覧（areas[] の権威定義表示）

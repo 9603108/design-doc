@@ -550,6 +550,9 @@ def build_event_processes(events: list, db_operations: list) -> list:
             "db_operations_ref": related_db_ops,
             "parameter_refs": [],
         })
+        # WHY: 下書きに無い処理(担当者の選択など)は event_processes に出典が付かず、出典 WARN で gate が止まる。events の出典を初期値にし、断片の出典(apply_unit_details)があればそちらで上書きする
+        if ev.get("src"):
+            processes[-1]["src"] = list(ev["src"])
     return processes
 
 

@@ -525,8 +525,6 @@ def _auto_screen_structure(feature_name: str = None):
         keys = {a.get("area_no"), a.get("legacy_id")} - {None, ""}
         names = [str(i.get("item_name")) for i in items if i.get("area_ref") in keys and i.get("item_name")]
         note = "、".join(names)
-        if len(note) > 40:
-            note = note[:39] + "…"
         label_no = _area_label_id(a.get("area_no", ""))
         children.append({"label": f"{label_no} {a.get('area_name', '')}".strip(), "note": note})
     root_label = layout.get("screen_name") or ""

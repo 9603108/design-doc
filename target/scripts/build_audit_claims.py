@@ -17,7 +17,7 @@ from pathlib import Path
 # 自分のフォルダを先頭に足して、通常実行でも -I でも同じ import が通るようにする(_config_loader・run_units の import より前に置く)
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from _config_loader import INTERMEDIATE_DIR, load_screen_config
+from _config_loader import INTERMEDIATE_DIR, get_source_files, load_screen_config
 from _srctext import read_src_text  # WHY: 案件のソースを UTF-8 → cp932 の順で読む(_srctext.py)。旧ソースの非 UTF-8 でも落とさない
 from run_units import load_units, owner_of
 
@@ -881,6 +881,20 @@ def _expand_ids(text, labels, road=""):
     return _ID_REF.sub(sub, text)
 
 
+def _page_source_files():
+    """画面を構成するファイル（screen_config の source_files のうち .xaml・.tsx・.cs）を、判定の全文の節に載せる候補として返す。
+    WHY: 画面の操作（数字キー・最後に操作したタイル・版数確認中の入力の無視）は、タイルの出典の行（XAML）の先の
+    code-behind と ViewModel に書かれる。出典の行だけを根拠にすると、判定が unknown になっていた（メニューの 32 件）。
+    意味合い: 全文を載せられる大きさのファイルだけ、判定の根拠になる（大きいファイルは従来どおり断片）。
+    呼出元 = build_claims。画面設定が無い・読めないときは空（従来どおり）。"""
+    try:
+        files = get_source_files()
+    except Exception:
+        return []
+    keep = [str(p) for p in files if p.suffix in (".xaml", ".tsx", ".cs")]
+    return [f for f in keep if Path(f).is_file()]
+
+
 def build_claims(merged, project_root, prior_ok, units, react=None):
     """判定項目の一覧を作る。prior_ok は前回 ok だった (text, src_excerpt) の集合で、そのまま除く（キャッシュ）。
     呼出元 = main() と _selftest()。owner は run_units.owner_of で欄の道筋から決める（引けなければ None）。
@@ -889,6 +903,7 @@ def build_claims(merged, project_root, prior_ok, units, react=None):
     cache = {}
     claims = []
     labels = _id_labels(merged)
+    page_files = _page_source_files()
     for kind, road, text, src, subject in _candidates(merged, react):
         excerpt = _excerpt(src, project_root, cache, merged, text) if src else ""  # 抜粋は元の文(番号つき)で引く
         if not excerpt:
@@ -911,7 +926,7 @@ def build_claims(merged, project_root, prior_ok, units, react=None):
             "text": text,
             "src_excerpt": excerpt,
             "src_excerpt_wide": excerpt_wide,
-            "src_files": src_files,
+            "src_files": src_files + [f for f in page_files if f not in src_files],
             "src_segs": src_segs,
             "src_ref": ({"file": src["file"], "line_start": src["line_start"], "line_end": src.get("line_end")} if src else None),
         })
