@@ -23,6 +23,43 @@ function json(file) {
     return JSON.parse(fs.readFileSync(file, 'utf8'));
 }
 
+// WHY: 構成図(2章・3.1)を docx に入れる。spec は compose_maui_design.py が screen_config の diagrams に書く。
+//      add_diagrams_to_intermediate -> diagram_id ごとに build_generic_diagram_svg -> extract_svg -> svg_to_png の順は
+//      SKILL.md の Phase 5 と同じ。図は target/diagrams/{機能名}_{id} に置かれる。
+//      図が作れなかっても生成は止めない(docx は箇条書きの代替になる)。前回の図を誤って拾わないよう、先に消す。
+//      返り値: PNG ができた図の数。
+function buildDiagrams(feature, intermediate, python, logPath) {
+    const ids = Object.keys(json(path.join(intermediate, feature + '_screen_config.json')).diagrams ?? {});
+    const diagrams = path.join(scripts, '..', 'diagrams');
+    fs.mkdirSync(diagrams, { recursive: true });
+    for (const id of ids) {
+        for (const ext of ['html', 'svg', 'png']) {
+            fs.rmSync(path.join(diagrams, feature + '_' + id + '.' + ext), { force: true });
+        }
+    }
+    const made = [];
+    try {
+        python('add_diagrams_to_intermediate.py', [feature]);
+        for (const id of ids) {
+            const base = path.join(diagrams, feature + '_' + id);
+            python('build_generic_diagram_svg.py', [feature, id]);
+            python('extract_svg.py', [base + '.html', base + '.svg']);
+            python('svg_to_png.py', [base + '.svg', base + '.png', '1400']);
+            made.push(id);
+        }
+    } catch (error) {
+        fs.appendFileSync(logPath, '[WARN] 構成図を作れなかった(代替表示で続行): ' + error.message + '\n');
+    }
+    // 作れなかった図は中間 JSON から外す(実在しない PNG を指さない)
+    const file = path.join(intermediate, feature + '.json');
+    const data = json(file);
+    if (Array.isArray(data.diagrams)) {
+        data.diagrams = data.diagrams.filter(d => made.includes(d.id));
+        fs.writeFileSync(file, JSON.stringify(data, null, 2));
+    }
+    return made.length;
+}
+
 function futurePath(candidate) {
     let ancestor = path.resolve(candidate);
     const pending = [];
@@ -77,12 +114,14 @@ function generate(page, output, options) {
         python('compose_maui_design.py', ['finish', ...composeArgs]);
         review = json(path.join(intermediate, 'unresolved.json'));
         python('verify_maui_design.py', [input, page]);
+        const diagramCount = buildDiagrams(feature, intermediate, python, logPath);
         python('verify_intermediate.py', [feature]);
         run(process.execPath, [path.join(scripts, 'generate_docx.js')], env, logPath);
         python('verify_docx_layout.py', [docx]);
         fs.renameSync(stage, destination);
         return { page, status: review.questions.length ? 'review' : 'complete', directory: destination,
-            events: draft.events.length, extractorUnresolved: draft.unresolved.length, questions: review.questions.length };
+            events: draft.events.length, extractorUnresolved: draft.unresolved.length, questions: review.questions.length,
+            diagrams: diagramCount };
     } catch (error) {
         return { page, status: 'failed', directory: stage, error: error.message,
             events: draft?.events.length, extractorUnresolved: draft?.unresolved.length, questions: review?.questions.length };

@@ -6,6 +6,7 @@ import os
 import re
 from hashlib import sha256
 from pathlib import Path
+from unicodedata import east_asian_width
 
 from _maui_design_facts import (
     ENTRY_TYPES, alert_messages, binding_path, code_without_comments, processing_facts, ref, xaml_layout,
@@ -70,16 +71,85 @@ class Review:
         return pending
 
 
+# WHY: 部品の種別だけで論理名が決まる領域(題名の帯・操作キーの帯)は、確認項目にせず機械で決める。
+#      根拠の行は領域の src に残す。接続: layout_data の _area_name が引く。
+AREA_BY_KIND = {"AppHeader": ("ヘッダエリア", "画面上端の題名の帯"),
+                "AppActionBar": ("操作キーエリア", "画面下端の操作キーの帯")}
+
+
+def _area_name(number, members, review):
+    """領域の論理名と説明を返す。部品の種別で決まる領域は機械で、それ以外は確認項目(回答が無い間は仮名)。"""
+    for kind, (name, description) in AREA_BY_KIND.items():
+        part = next((f for f in members if f["kind"] == kind), None)
+        # 操作キーの帯は、帯そのものと、帯から展開したキーのボタン(src が帯と同じ)だけで成り立つ領域に限る
+        if part and all(f["kind"] == kind or f["src"] == part["src"] for f in members):
+            return name, description
+    first = members[0]
+    name = review.decide(f"AR{number}.area_name", "画面エリアの論理名",
+                         {"src": first["src"], "element": first["name"] or first["kind"]},
+                         fallback=f"画面領域{number}")
+    return name, "画面上の配置領域"
+
+
+def _display_width(text):
+    return sum(2 if east_asian_width(c) in "WF" else 1 for c in text)
+
+
+def _area_labels(items, area_no):
+    """領域に置く項目の表示名(同名は1つ、操作キーの帯そのものは除く)。"""
+    labels = []
+    for item in items:
+        if item["area_ref"] != area_no or item["element"] == "AppActionBar":
+            continue
+        label = item["item_name"]
+        if item["item_type"] == "Button":
+            label = f"[{item['element']} {label}]" if re.fullmatch(r"F\d+", item["element"]) else f"[{label}]"
+        if label not in labels:
+            labels.append(label)
+    return labels
+
+
+def _ascii_diagram(layout, inner=44, max_lines=3):
+    """領域を上から下へ積んだ配置の図(等幅の文字)。全角は2桁として桁をそろえる。"""
+    border = "+" + "-" * (inner + 2) + "+"
+    rows = [border]
+    for area in layout["areas"]:
+        lines = [f"[{area['area_no']}] {area['area_name']}"]
+        current = ""
+        body = []
+        for label in _area_labels(layout["items"], area["area_no"]):
+            if current and _display_width("  " + current + " / " + label) > inner:
+                body.append(current)
+                current = label
+            else:
+                current = f"{current} / {label}" if current else label
+        if current:
+            body.append(current)
+        if len(body) > max_lines:
+            body = body[:max_lines]
+            body[-1] = body[-1] + " ..."
+        lines += ["  " + line for line in body]
+        for line in lines:
+            rows.append("| " + line + " " * max(inner - _display_width(line), 0) + " |")
+        rows.append(border)
+    return "\n".join(rows)
+
+
 def layout_data(facts, review):
+    groups = {}
+    for fact in facts:
+        levels = fact["placement"]
+        groups.setdefault(tuple(levels[0]) if levels else ("", ""), []).append(fact)
     areas = {}
     items, initializations = [], []
+    for group, members in groups.items():
+        number = len(areas) + 1
+        name, description = _area_name(number, members, review)
+        areas[group] = {"area_no": f"AR{number}", "area_name": name, "screen_no": str(number),
+                        "description": description, "src": members[0]["src"]}
     for fact in facts:
         levels = fact["placement"]
         group = tuple(levels[0]) if levels else ("", "")
-        if group not in areas:
-            number = len(areas) + 1
-            areas[group] = {"area_no": f"AR{number}", "area_name": f"画面領域{number}",
-                            "screen_no": str(number), "description": "画面上の配置領域"}
         area = areas[group]
         number = len(items) + 1
         item_id = f"IT{number}"
@@ -114,7 +184,9 @@ def layout_data(facts, review):
                                 "active": active, "visible": visible, "initial_value": initial, "src": fact["src"]})
     if not areas:
         areas[("", "")] = {"area_no": "AR1", "area_name": "画面領域1", "screen_no": "1", "description": "画面全体"}
-    return {"areas": list(areas.values()), "items": items}, initializations
+    layout = {"areas": list(areas.values()), "items": items}
+    layout["diagram_ascii"] = _ascii_diagram(layout)
+    return layout, initializations
 
 
 def exchange_rows(draft, source_paths, layout, review, naming, uploads, unattached_uploads):
@@ -314,6 +386,54 @@ def process_rows(draft, implementation, layout, screen_name, apis, backends, rev
     return events, details, fronts, list(groups.values())
 
 
+def _clip(text, limit):
+    return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+def diagram_specs(screen_name, layout, events, fronts, backends):
+    """構成図の spec(screen_config の diagrams)を、画面の事実から作る。形は 17_構成図生成.md。
+
+    process_structure: 画面表示 -> 初期表示 -> 操作ごとの分岐(どの操作か)。連携を呼ぶ操作の下に連携先を置く。
+    screen_structure: 画面 > 画面全体 > 領域(領域に置く項目名を注記)。ラベルの先頭は領域番号(verify_intermediate の検査に合う形)。
+    """
+    be_names = {b["process_id"]: b["name"] for b in backends.values()}
+    nodes = [{"id": "start", "label": f"{screen_name}を表示", "style": "start"}]
+    edges, prev, prev_label, ops = [], "start", "", []
+    for event, front in zip(events, fronts):
+        if event["event_code"] == "EV00":
+            nodes.append({"id": "init", "label": front["name"], "style": "process"})
+            edges.append({"from": "start", "to": "init"})
+            prev = "init"
+        else:
+            ops.append(front)
+    for i, front in enumerate(ops, 1):
+        decided = len(ops) > 1 and i < len(ops)
+        if decided:
+            nodes.append({"id": f"d{i}", "label": f"{front['name']}か", "style": "decision"})
+            edges.append({"from": prev, "to": f"d{i}", **({"label": prev_label} if prev_label else {})})
+        nodes.append({"id": f"op{i}", "label": front["name"], "style": "process"})
+        edges.append({"from": f"d{i}" if decided else prev, "to": f"op{i}",
+                      **({"label": "はい"} if decided else {"label": prev_label} if prev_label else {})})
+        called = next((be_names[s["backend_call"]["backend_ref"]] for s in front["steps"]
+                       if s["kind"] == "backend_call" and s["backend_call"]["backend_ref"] in be_names), "")
+        if called:
+            nodes.append({"id": f"be{i}", "label": called, "style": "data"})
+            edges.append({"from": f"op{i}", "to": f"be{i}"})
+        prev, prev_label = f"d{i}", "いいえ"
+    children = [{"label": f"{area['area_no']} {area['area_name']}",
+                 "note": _clip("、".join(_area_labels(layout["items"], area["area_no"])), 36)}
+                for area in layout["areas"]]
+    return {
+        "process_structure": {"type": "flowchart", "title": "処理構成図", "doc_section": "§2.1",
+                              "embed_size": {"width_px": 600, "height_px": 480},
+                              "spec": {"nodes": nodes, "edges": edges}},
+        "screen_structure": {"type": "nested", "title": "画面構成図", "doc_section": "§3.1",
+                             "embed_size": {"width_px": 640, "height_px": 130 + 64 * len(children)},
+                             "spec": {"structure": [{"label": screen_name, "children": [
+                                 {"label": "画面全体", "children": children}]}]}},
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("stage", choices=("prepare", "finish"))
@@ -401,6 +521,7 @@ def main():
     write_json(directory / f"{feature}_screen_config.json", {
         "feature_name": feature, "screen_name": screen_name, "source_files": draft["source_files"],
         "source_html_path": "", "project_root": str(Path(args.page).parent.parent),
+        "diagrams": diagram_specs(screen_name, layout, events, fronts, backends),
     })
     write_json(directory / f"{feature}_project_config.json", project)
     write_json(state_file, {
