@@ -201,7 +201,7 @@ _VIS_LABEL = {True: "表示", False: "非表示", None: "条件付き(式)"}
 
 
 def _visibility(elements: list, env: dict) -> tuple:
-    """画面項目の（活性, 表示）。結ぶ jsx 要素が無ければ仮埋め（活性・表示）のまま。
+    """画面項目の（活性, 表示）。結ぶ jsx 要素が無ければ活性・表示とも「要確認」にする。
     要素が複数あって結果が割れるときは「条件付き(式)」にする（どれが画面の項目かを推測しない）。
     WHY: 表示条件の鎖・disabled の式を state の初期値で評価し、評価できないものは「条件付き(式)」と書く。"""
     if not elements:
@@ -483,6 +483,13 @@ def build_initialization(events: list, screen_layout: dict, db_operations: list 
             active, visible = fact["active"], _VIS_LABEL[fact["visible"]]
         else:
             active, visible = _visibility(els, env)
+            # XAML は JSX の要素に結べない。S1 が確認した状態だけを採用する。
+            if not els and any(str(src.get("file", "")).lower().endswith(".xaml")
+                               for src in sl_item.get("src") or [] if isinstance(src, dict)):
+                if sl_item.get("initial_active") in ("活性", "非活性", "条件付き(式)"):
+                    active = sl_item["initial_active"]
+                if sl_item.get("initial_visible") in ("表示", "非表示", "条件付き(式)"):
+                    visible = sl_item["initial_visible"]
         items.append({
             "no": len(items) + 1,
             "screen_no": sl_item.get("screen_no", ""),
@@ -699,19 +706,19 @@ def _selftest_initialization() -> int:
 
     # 期待は (活性, 表示, 初期値)。合計・読込中…は偽の条件で隠れる。式の注記は評価できず「条件付き(式)」。CSV出力は rows が空なので非活性
     want = {
-        "集計開始日": ("活性", "表示", "当月1日(UTC+9時間基準)"),
+        "集計開始日": ("要確認", "要確認", "当月1日(UTC+9時間基準)"),
         "店舗": ("活性", "表示", "- 全店 -"),
         "集計単位": ("活性", "表示", "レジ別（現行と同じ）"),
-        "別の選択欄": ("活性", "表示", "shop"),
-        "空欄項目も表示": ("活性", "表示", "false"),
-        "表示": ("活性", "表示", "Blank"),
+        "別の選択欄": ("要確認", "要確認", "shop"),
+        "空欄項目も表示": ("要確認", "要確認", "false"),
+        "表示": ("要確認", "要確認", "Blank"),
         "合計": ("活性", "非表示", "Blank"),
         "読込中…": ("活性", "非表示", "Blank"),
         "注記文": ("活性", "表示", "注記文"),
         "式の注記": ("活性", "条件付き(式)", "Blank"),
         "CSV出力": ("非活性", "表示", "CSV出力"),  # ボタンの初期値は画面の文言（label）
-        "未設定の項目": ("活性", "表示", "Blank"),
-        "手書きの項目": ("活性", "表示", "手書き"),
+        "未設定の項目": ("要確認", "要確認", "Blank"),
+        "手書きの項目": ("要確認", "要確認", "手書き"),
         "画面見出し": ("活性", "表示", "業務見出し"),  # 名前は違うが example の文言で h1 に結ぶ（初期表示で見える）
         "読込中表示": ("活性", "非表示", "Blank"),  # visible_chain が空で visible_if=loading（初期は偽）
         "エラー表示": ("活性", "非表示", "Blank"),  # 同上
@@ -771,10 +778,16 @@ def _selftest_initialization() -> int:
         print(f"[selftest NG] 実ソースの初期処理の表 {rv}")
         return 1
 
-    # 下書きが無いときは仮埋め（活性・表示）と Blank、空の参照になる
+    # 下書きが無いときは活性・表示を要確認とし、初期値は Blank、参照は空になる
     bare = build_initialization(events, screen, dbs, [])
+    xaml_item = {"item_name": "確認", "src": [{"file": "Test.xaml"}],
+                 "initial_active": "非活性", "initial_visible": "非表示", "initial_value": "1"}
+    rows = build_initialization(events, {"items": [xaml_item, dict(xaml_item, initial_active="不正", src=[]),
+                                                  dict(xaml_item, initial_visible="不正")]}, [], [])["items"]
+    assert (rows[0]["active"], rows[0]["visible"], rows[0]["initial_value"]) == ("非活性", "非表示", "1")
+    assert rows[1]["visible"] == rows[2]["visible"] == "要確認"
     bv = {i["item_name"]: (i["active"], i["visible"], i["initial_value"]) for i in bare["items"]}
-    if bv["集計単位"] != ("活性", "表示", "Blank") or bv["CSV出力"] != ("活性", "表示", "Blank") or bare["db_operations_ref"] != []:
+    if bv["集計単位"] != ("要確認", "要確認", "Blank") or bv["CSV出力"] != ("要確認", "要確認", "Blank") or bare["db_operations_ref"] != []:
         print("[selftest NG] 下書き無しの初期処理")
         return 1
     # src（TSX の行範囲）で位置から結ぶ項目。部品の呼出元（hidden）・配列の使用箇所・括弧なしの直接形・{式} の文言・ボタンの label を、実ファイルで確かめる。

@@ -378,6 +378,25 @@ def run_gate(feat):
     audit_unknown = 0
     try:
         rows = json.loads(results_p.read_text(encoding="utf-8"))
+        claims_p = INTER / f"{feat}_audit_claims.json"
+        claims = json.loads(claims_p.read_text(encoding="utf-8"))
+        if not isinstance(rows, list) or not rows or not all(isinstance(r, dict) for r in rows):
+            raise ValueError("判定結果が空または不正")
+        if not isinstance(claims, list) or not all(isinstance(c, dict) for c in claims):
+            raise ValueError("現在の判定項目が不正")
+        # ID は再生成で変わるため、キャッシュと同じ本文・出典抜粋で照合する。
+        def audit_key(row):
+            if not isinstance(row.get("text"), str) or not row["text"] or not row.get("src_excerpt"):
+                raise ValueError("判定項目の本文または出典が空")
+            return row["text"], json.dumps(row["src_excerpt"], ensure_ascii=False, sort_keys=True)
+        for row in rows:
+            if row.get("verdict") not in ("ok", "ng", "unknown"):
+                raise ValueError("判定結果の verdict が不正")
+            audit_key(row)
+        audited = {audit_key(row) for row in rows if row["verdict"] == "ok"}
+        missing = [c for c in claims if audit_key(c) not in audited]
+        if missing:
+            raise ValueError(f"現在の判定項目 {len(missing)} 件が未判定")
         audit_ng = len(audit_sendbacks(rows, load_units()))
         # WHY: unknown は「ソースと合っているか確かめられていない」で、再判定(sonnet)後も残る。差し戻し(ng)には入らないため、
         # 数えないと unknown が残ったまま合格する(run20 は 22 件のまま通りうる)。1件でもあれば不合格にし、件数を出す。
@@ -625,7 +644,7 @@ def selftest():
     class _Proc:
         def __init__(self, rc, out=""):
             self.returncode, self.stdout, self.stderr = rc, out, ""
-    ng_row = [{"id": "AC001", "kind": "remarks", "owner": "S1", "text": "t", "verdict": "ng", "reason": "r"}]
+    ng_row = [{"id": "AC001", "kind": "remarks", "owner": "S1", "text": "t", "src_excerpt": "source", "verdict": "ng", "reason": "r"}]
     ok_row = [dict(ng_row[0], verdict="ok")]
     g = globals()
     old_after, old_run, old_inter = g["run_after"], subprocess.run, INTER
@@ -633,6 +652,8 @@ def selftest():
         with tempfile.TemporaryDirectory() as td:
             INTER = Path(td)
             audit_p = Path(td) / "機能_audit_results.json"
+            claims_p = Path(td) / "機能_audit_claims.json"
+            claims_p.write_text("[]", encoding="utf-8")
 
             def gate(after_rc, warn_rc, rows):
                 g["run_after"] = lambda feat: (print(json.dumps({"stopped_at": "x", "sendbacks": {}})) or after_rc)
@@ -658,6 +679,21 @@ def selftest():
             assert rc == 1 and not o["ok"] and o["audit_ng"] == 0 and o["audit_unknown"] == 2, o
             rc, o = gate(0, 0, None)
             assert rc == 1 and "audit 未実施" in o["audit_reason"], o
+            rc, o = gate(0, 0, [])
+            assert rc == 1 and "空または不正" in o["audit_reason"], o
+            claims_p.write_text(json.dumps([{"id": "AC001", "text": "new", "src_excerpt": "source"}]), encoding="utf-8")
+            rc, o = gate(0, 0, ok_row)
+            assert rc == 1 and "未判定" in o["audit_reason"], o
+            claims_p.write_text(json.dumps([{"id": "AC999", "text": "t", "src_excerpt": "source"}]), encoding="utf-8")
+            rc, o = gate(0, 0, ok_row)
+            assert rc == 0 and o["ok"], o
+            claims_p.write_text("[]", encoding="utf-8")
+            rc, o = gate(0, 0, ok_row)
+            assert rc == 0 and o["ok"], o
+            claims_p.unlink()
+            rc, o = gate(0, 0, ok_row)
+            assert rc == 1 and "audit 未実施" in o["audit_reason"], o
+            claims_p.write_text("[]", encoding="utf-8")
             # 理由の空な許可リストは例外で落とさず不合格(JSON が読め ok が偽、検査の subprocess は流れない)
             bad_p = Path(td) / "機能_warn_allow.json"
             bad_p.write_text(json.dumps({"allow": [{"key": "x", "reason": "", "date": "2026-10-16"}]}), encoding="utf-8")

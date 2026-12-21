@@ -270,7 +270,7 @@ _TYPE_WORDS = (
     ("code", re.compile(r"コード|番号|ID|code")),
     ("name", re.compile(r"名$|名称|氏名|担当者|店舗|店名|顧客|得意先|取引先")),
 )
-_UNIT = re.compile(r"単位[:：=]?\s*([^\s,、。)）]+)")
+_UNIT = re.compile(r"単位\s*[:：=]\s*([^\s,、。)）]+)")
 # 実行時の値が1つ入る欄の item_type(15_中間JSONスキーマ.md の items[].item_type)。ここに無い型は触らない。
 # WHY: Grid(行数の例)・Checkbox/RadioButton(ON・選択肢)・Button・Link は項目名に「売上」「税」などを含んでも例示値が値1つではなく、見本値で上書きすると壊れる。
 # ComboBox も外す: 例示値は選択肢の字面(POS の店舗は「- 全店 -」)で、見本値にすると選択肢が消える。
@@ -412,6 +412,9 @@ def _selftest():
             {"item_name": "売上金額", "item_type": "Input", "example": "500 円"},
             {"item_name": "対象日付", "item_type": "Calendar", "example": "2025/1/1"},
             {"item_name": "点数", "item_type": "Input", "example": "9 点", "format": "単位: 点"},
+            {"item_name": "上段の数量", "item_type": "Input", "example": "123", "remarks": "上段の単位で入荷した数量を入力する。数字のキーボードを使う。"},
+            {"item_name": "下段の数量", "item_type": "Input", "example": "123", "remarks": "下段の単位で入荷した数量を入力する。"},
+            {"item_name": "入荷数量", "item_type": "Input", "example": "1", "remarks": "単位：ケース"},
             {"item_name": "備考", "item_type": "Input", "example": "自由記述"},                      # 型が取れない欄は触らない
             {"item_name": "店舗名(出典あり)", "item_type": "Input", "example": "店舗", "src": src(at("<label>"), at("<label>"))},  # 出典が字面を決める欄は触らない
             {"item_name": "担当者名ラベル", "item_type": "Label", "example": "店舗", "src": src(at("<label>"), at("<label>"))},  # Label は対象外
@@ -446,6 +449,12 @@ def _selftest():
         assert ex["強調と続き"] == "旧", ex["強調と続き"]            # 強調要素で始まる範囲の後ろに文字が続くと、見出しの項目か本文の項目か決まらない
         assert ex["店名"] == "実行時の値" and ex["担当者名"] == "実行時の値", (ex["店名"], ex["担当者名"])
         assert ex["売上金額"] == "1,234 円" and ex["対象日付"] == "2026-10-01" and ex["点数"] == "123 点", ex
+        assert ex["上段の数量"] == "123" and ex["下段の数量"] == "123" and ex["入荷数量"] == "123 ケース", ex
+        # 入荷詳細の実例: 説明文を単位として取り込むと例示値の出典検査が警告する。
+        from verify_vs_source import check_examples
+        quantity = next(i for i in out["screen_layout"]["items"] if i["item_name"] == "上段の数量")
+        assert check_examples([quantity], []) == []
+        assert check_examples([{**quantity, "example": "123 で入荷した数量を入力する"}], [])
         assert (ex["売上明細"], ex["税込で表示"], ex["店舗区分"], ex["日付で絞る"], ex["店舗名"]) == ("22行", "ON", "全店", "絞る", "店舗一覧"), ex  # 値1つの型でない欄は触らない
         assert ex["表示店名"] == "- 全店 -", ex["表示店名"]
         assert ex["備考"] == "自由記述" and ex["店舗名(出典あり)"] == "店舗" and ex["担当者名ラベル"] == "店舗", ex

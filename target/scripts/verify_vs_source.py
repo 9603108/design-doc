@@ -327,6 +327,11 @@ def collect_source_strings(files):
         else:
             for m in _QUOTED.finditer(text):
                 out.add(norm(m.group(1) or m.group(2) or ""))
+                # C# の通常文字列では制御文字のエスケープが表示時に空白になる。
+                # 逐語的文字列と、二重にエスケープしたバックスラッシュは展開しない。
+                if f.suffix.lower() == ".cs" and m.group(1) and not text[max(0, m.start()-2):m.start()].endswith(("@", "@$")):
+                    value = re.sub(r"\\(\\|[nrt])", lambda x: "\\" if x[1] == "\\" else " ", m[1])
+                    out.add(norm(value))
             for m in _TEMPLATE.finditer(text):
                 out.update(norm(p) for p in re.split(r"\$\{[^}]*\}", m.group(1)))
             out.update(norm(m.group(1)) for m in _JSX_TEXT.finditer(text))
@@ -1430,6 +1435,12 @@ def form_info_line(lines):
 
 
 def selftest():
+    with tempfile.TemporaryDirectory() as tmp:
+        cs = Path(tmp) / "Messages.cs"
+        cs.write_text(r'const string a = "送信失敗。\r\n再試行"; const string b = @"原文\n保持"; const string c = "文字\\n保持";', encoding="utf-8")
+        values = collect_source_strings([cs])
+        assert "送信失敗。 再試行" in values
+        assert "原文 保持" not in values and "文字 保持" not in values
     # W11: 例示値の行数(T=22・L=14 の表)と書式を落とした transform
     w11_rows = [{"array": "LEFT", "specs": [{"label": f"r{i}", "kin": f"k{i}", "cnt": None, "dead": i >= 14} for i in range(22)]}]
     w11_it = lambda ex, rm="", fmt="": [{"no": "IT17", "item_name": "合計カードの会計表", "example": ex, "remarks": rm, "format": fmt}]

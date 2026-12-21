@@ -1508,7 +1508,37 @@ def _fixed_for_item(s: dict, literal: list) -> list:
     return out
 
 
-def check_initialization_items(merged: dict, drafts: list = None) -> list:
+def _static_xaml_defaults(items, sc):
+    """全項目に明示した初期状態と XAML の既定値が一致する場合だけ一色を許す。"""
+    import xml.etree.ElementTree as ET
+    if not items or not sc:
+        return False
+    files = set()
+    for item in items:
+        if item.get("initial_active") != "活性" or item.get("initial_visible") != "表示":
+            return False
+        refs = [r for r in item.get("src") or [] if isinstance(r, dict)
+                and str(r.get("file")).lower().endswith(".xaml") and r.get("line_start")]
+        if not refs:
+            return False
+        files.add(refs[0]["file"])
+    for name in files:
+        path = _resolve_src_file(name, sc.get("project_root") or ".")
+        if not path:
+            return False
+        try:
+            root = ET.parse(path).getroot()
+        except (OSError, ET.ParseError):
+            return False
+        for el in root.iter():
+            if el.tag.rsplit("}", 1)[-1] in ("Setter", "Trigger", "DataTrigger", "VisualState"):
+                return False
+            if any(el.get(k, "True").lower() != "true" for k in ("IsVisible", "IsEnabled")):
+                return False
+    return True
+
+
+def check_initialization_items(merged: dict, drafts: list = None, sc=None) -> list:
     """B16 (round9): 初期処理の表の中身を検査する。
 
     判定ルール:
@@ -1530,7 +1560,8 @@ def check_initialization_items(merged: dict, drafts: list = None) -> list:
     sl_items = (merged.get("screen_layout") or {}).get("items") or []
     if len(init_items) != len(sl_items):
         issues.append(("ERROR", f"initialization.items が {len(init_items)} 件で screen_layout.items の {len(sl_items)} 件と一致しない（画面項目と同数にする）"))
-    if init_items and all(str(i.get("active") or "") == "活性" and str(i.get("visible") or "") == "表示" for i in init_items):
+    if (init_items and all(i.get("active") == "活性" and i.get("visible") == "表示" for i in init_items)
+            and not _static_xaml_defaults(sl_items, sc)):
         issues.append(("ERROR", "initialization.items が全項目「活性/表示」の一色（表示条件・disabled を評価できた項目が1つも無い。仮埋めのまま）"))
     # (c) 固定文の判定。state の初期値で表示条件を評価する（merge_partials と同じ評価器・同じ下書きの事実）
     drafts = drafts or []
@@ -1930,6 +1961,17 @@ def _selftest() -> int:
     # 注記は文字列リテラル「注記」の要素に名前で結ばれ、初期表示で見える。初期値が Blank なので固定文の ERROR
     lit = [{"jsx_elements": [{"text": "注記", "visible_chain": []}]}]
     msgs = [m for _, m in check_initialization_items(bad_init, lit)]
+    import tempfile
+    with tempfile.TemporaryDirectory() as td:
+        page = Path(td) / "Page.xaml"
+        page.write_text("<Grid><Label/></Grid>", encoding="utf-8")
+        item = {"initial_active": "活性", "initial_visible": "表示",
+                "src": [{"file": str(page), "line_start": 1}]}
+        config = {"project_root": td}
+        assert _static_xaml_defaults([item], config)
+        assert not _static_xaml_defaults([item, {}], config)
+        page.write_text('<Grid IsVisible="{Binding Show}"><Label/></Grid>', encoding="utf-8")
+        assert not _static_xaml_defaults([item], config)
     if not (any("一色" in m for m in msgs) and any("固定文" in m for m in msgs)):
         print(f"[selftest NG] 初期処理の一色・固定文の ERROR が出ない: {msgs}")
         return 1
@@ -2355,7 +2397,7 @@ def main():
     # 2026-10-13 案 A4: 出典(src)の無い記述は WARN、対象外のファイル・作り話の行番号は ERROR
     all_issues.extend(check_src(merged, sc))
     # B16 (round9): 初期処理の表（件数・一色・固定文）、動作語の空、構成図の ID、共通ロジックの呼出元
-    all_issues.extend(check_initialization_items(merged, _load_react_drafts()))
+    all_issues.extend(check_initialization_items(merged, _load_react_drafts(), sc))
     all_issues.extend(check_event_action(merged))
     all_issues.extend(check_diagram_ids(merged))
     all_issues.extend(check_common_logic_callers(merged))
