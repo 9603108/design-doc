@@ -75,6 +75,21 @@ function contains(parent, candidate) {
     return !relative || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative));
 }
 
+// WHY: 最終成果物の名前(フォルダ・docx)だけを画面の日本語論理名にする。中間ファイルは物理名のまま。
+//      論理名が無い・物理名と同じ・ASCII だけのときは feature のまま(従来どおり)。
+function logicalLabel(intermediate, feature) {
+    const config = path.join(intermediate, feature + '_screen_config.json');
+    const candidates = [fs.existsSync(config) ? json(config).screen_name : undefined, json(path.join(intermediate, feature + '.json')).meta?.screen_name];
+    // WHY: compose_maui_design.py は回答が無い画面名を「論理名未定」で埋める。これは未確定なので物理名のままにする。
+    const name = candidates.find(value => typeof value === 'string' && value.trim() && value.trim() !== '論理名未定');
+    if (!name) {
+        return feature;
+    }
+    const label = name.trim().replace(/画面$/, '').trim()
+        .replace(/[\/\\:*?"<>|]/g, ch => ({ '/': '／', '\\': '＼', ':': '：', '*': '＊', '?': '？', '"': '＂', '<': '＜', '>': '＞', '|': '｜' })[ch]);
+    return !label || label === feature || /^[\x00-\x7f]*$/.test(label) ? feature : label;
+}
+
 function generate(page, output, options) {
     const feature = path.basename(page, path.extname(page));
     const destination = path.join(output, feature);
@@ -118,8 +133,16 @@ function generate(page, output, options) {
         python('verify_intermediate.py', [feature]);
         run(process.execPath, [path.join(scripts, 'generate_docx.js')], env, logPath);
         python('verify_docx_layout.py', [docx]);
-        fs.renameSync(stage, destination);
-        return { page, status: review.questions.length ? 'review' : 'complete', directory: destination,
+        const label = logicalLabel(intermediate, feature);
+        const finalDirectory = path.join(output, label);
+        if (fs.existsSync(finalDirectory)) {
+            throw new Error('既存成果物を保護: ' + finalDirectory);
+        }
+        const finalDocx = path.join(documents, '詳細設計書_' + label + '.docx');
+        fs.renameSync(docx, finalDocx);
+        fs.renameSync(stage, finalDirectory);
+        return { page, status: review.questions.length ? 'review' : 'complete', directory: finalDirectory,
+            docx: path.join(finalDirectory, 'output', path.basename(finalDocx)),
             events: draft.events.length, extractorUnresolved: draft.unresolved.length, questions: review.questions.length,
             diagrams: diagramCount };
     } catch (error) {

@@ -27,8 +27,18 @@ function xmlPart(docx, part = 'word/document.xml') {
         docx, part], 0).stdout;
 }
 
+// WHY: 最終フォルダ名は画面の日本語論理名になる。中間 JSON の位置で画面のフォルダを探す。
+function screenDir(root, feature) {
+    const found = fs.readdirSync(root).map(name => path.join(root, name))
+        .find(dir => fs.existsSync(path.join(dir, 'intermediate', feature + '.json')));
+    if (!found) {
+        throw new Error('no directory for ' + feature);
+    }
+    return found;
+}
+
 function generatedFile(location, feature, kind, file) {
-    return path.join(location, feature, kind, file);
+    return path.join(screenDir(location, feature), kind, file);
 }
 
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'maui-design-test-'));
@@ -75,7 +85,7 @@ try {
         assert.match(log, /S1: \d+ 項目、ERROR 0 件/);
         assert.match(log, /検証結果: ERROR 0 件/);
         assert.match(log, /verify_docx_layout\.py/);
-        const docx = generatedFile(output, feature, 'output', '詳細設計書_' + feature + '.docx');
+        const docx = result.docx;
         assert.ok(fs.statSync(docx).size > 0, feature);
         const mergedDocument = json(generatedFile(output, feature, 'intermediate', feature + '.json'));
         issueCounts.push(mergedDocument.maui_review.pending.length);
@@ -87,9 +97,9 @@ try {
     const feature = 'InquiryShelfPage';
     const outputForPage = path.join(temp, 'single');
     const command = path.join(scripts, 'generate_design.js');
-    const generated = (dir, relative) => path.join(dir, feature, relative);
+    const generated = (dir, relative) => path.join(screenDir(dir, feature), relative);
     const inter = 'intermediate/' + feature + '.json';
-    const docx = 'output/詳細設計書_' + feature + '.docx';
+    const docx = 'output/' + path.basename(summary.results.find(result => path.parse(result.page).name === feature).docx);
     const probe = ['--page', page];
     run(process.execPath, [command, ...probe, '--output', outputForPage], 1);
     assert.deepEqual(json(generated(output, inter)), json(generated(outputForPage, inter)));
@@ -99,7 +109,7 @@ try {
     assert.match(batchXml, /初期表示後の画面項目/);
     assert.match(batchXml, /未確定の点/);
     assert.doesNotMatch(batchXml, /SearchCommand|Current\.Tanaban1/);
-    const prepXml = xmlPart(generatedFile(output, 'InquiryPrepPage', 'output', '詳細設計書_InquiryPrepPage.docx'));
+    const prepXml = xmlPart(summary.results.find(result => path.parse(result.page).name === 'InquiryPrepPage').docx);
     assert.match(prepXml, /要求ファイルの書込み・送信/);
     assert.match(prepXml, /応答ファイルの取得/);
 
