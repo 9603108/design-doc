@@ -337,6 +337,17 @@ def normalize_event(ev: dict, areas_by_name: dict, items_by_no: dict, items_by_n
         # 項目解決
         item = resolve_item(parsed.get("item_no"), parsed.get("item_name_raw") or "", items_by_no, items_by_name)
         if item:
+            # area が無い trigger(項目名がエリア名で始まらない形)は、項目の area_ref からエリアを引く。
+            # 引かないと area_ref が空になり、verify_intermediate の check_screen_operation_trigger_area_ref が ERROR にする。
+            # 上の「area が無くて item_no があれば」と同じ逆引きを、item_no が無い trigger にも当てる。
+            if area is None and item.get("area_ref"):
+                for ad in areas_by_name.values():
+                    if item["area_ref"] in (ad.get("area_no"), ad.get("legacy_id")):
+                        area = ad
+                        break
+                if area:
+                    new_location.append(area["area_name"])
+                    area_ref = area["area_no"]
             new_location.append(item["item_name"])
             item_ref_no = item["no"]
             item_name_normalized = item["item_name"]
@@ -512,7 +523,7 @@ def selftest() -> int:
     接続情報: main() の --selftest から呼ぶ(機能名・中間 JSON は不要)。
     """
     area = {"area_name": "棚分析エリア", "area_no": 1}
-    names = ["棚数", "棚数を1減らす", "棚数を1増やす", "棚数を0.5増やす", "担当割りの行を外す", "分類1の棚数を戻す", "保存"]
+    names = ["棚数", "棚数を1減らす", "棚数を1増やす", "棚数を0.5増やす", "担当割りの行を外す", "分類1の棚数を戻す", "保存", "一覧の上スワイプ"]
     items_by_no = {i + 1: {"no": i + 1, "item_name": n, "area_ref": 1} for i, n in enumerate(names)}
     items_by_name = {it["item_name"]: [it] for it in items_by_no.values()}
     areas_by_name = {area["area_name"]: area}
@@ -538,6 +549,11 @@ def selftest() -> int:
         if got != want:
             ng += 1
             print(f"[NG] {trigger}\n  期待 {want}\n  実際 {got}", file=sys.stderr)
+    # 項目名がエリア名で始まらない trigger は area が引けないが、項目の area_ref からエリアを引き area_ref を付ける
+    ev = normalize_event({"trigger": "テスト画面の一覧の上スワイプを上スワイプする。", "source_kind": "screen"}, areas_by_name, items_by_no, items_by_name)
+    if ev.get("area_ref") != area["area_no"]:
+        ng += 1
+        print(f"[NG] area_ref が付かない: {ev}", file=sys.stderr)
     if ng:
         return 1
     print(f"[OK] normalize_screen_terminology selftest {len(cases)} 件")
