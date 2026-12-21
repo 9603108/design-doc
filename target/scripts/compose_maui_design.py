@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Compose one MAUI draft using the shared partial merger and an evidence-bound review."""
+import argparse
+import json
+import os
+import re
+from hashlib import sha256
+from pathlib import Path
+
+from _maui_design_facts import (
+    ENTRY_TYPES, alert_messages, binding_path, code_without_comments, processing_facts, ref, xaml_layout,
+)
+from _units import split_partials
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def read_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def digest(value):
+    return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+
+
+def business_name(value):
+    return isinstance(value, str) and 0 < len(value.strip()) <= 60 and bool(
+        re.search(r"[ぁ-んァ-ン一-龯]", value)) and not re.search(r"[\r\n{}<>\[\]]", value)
+
+
+class Review:
+    def __init__(self, fingerprint, dictionary, answers):
+        self.fingerprint = fingerprint
+        self.dictionary = dictionary
+        self.answers = answers
+        self.questions = {}
+
+    def decide(self, key, question, evidence, choices=(), fallback="未確定"):
+        entry = {"question": question, "evidence": evidence, "choices": list(choices)}
+        question_id = digest([key, entry])[:20]
+        entry.update({"id": question_id, "field": key})
+        if question_id in self.questions:
+            return self.questions[question_id].get("answer", fallback)
+        self.questions[question_id] = entry
+        if question_id not in self.answers:
+            return fallback
+        answer = self.answers[question_id]
+        if not (answer in choices if choices else business_name(answer)):
+            raise ValueError(f"回答の値が不正: {question_id}")
+        entry["answer"] = answer.strip()
+        return entry["answer"]
+
+    def name(self, key, term, label, evidence):
+        if label:
+            return label
+        if term and term in self.dictionary:
+            return self.dictionary[term]
+        return self.decide(key, "画面や業務で使う論理名", evidence, fallback="論理名未定")
+
+    def export(self, directory):
+        unknown = self.answers.keys() - self.questions.keys()
+        if unknown:
+            raise ValueError("未確定項目以外への回答: " + ", ".join(sorted(unknown)))
+        pending = [q for q in self.questions.values() if "answer" not in q]
+        accepted = {q["id"]: q["answer"] for q in self.questions.values() if "answer" in q}
+        write_json(directory / "unresolved.json", {"input_hash": self.fingerprint, "questions": pending})
+        write_json(directory / "accepted_answers.json", {"input_hash": self.fingerprint, "answers": accepted})
+        return pending
+
+
+def layout_data(facts, review):
+    areas = {}
+    items, initializations = [], []
+    for fact in facts:
+        levels = fact["placement"]
+        group = tuple(levels[0]) if levels else ("", "")
+        if group not in areas:
+            number = len(areas) + 1
+            areas[group] = {"area_no": f"AR{number}", "area_name": f"画面領域{number}",
+                            "screen_no": str(number), "description": "画面上の配置領域"}
+        area = areas[group]
+        number = len(items) + 1
+        item_id = f"IT{number}"
+        binding = binding_path(fact["binding"])
+        evidence = {"src": fact["src"], "binding": fact["binding"], "element": fact["name"] or fact["kind"]}
+        name = review.name(item_id + ".item_name", binding or fact["name"], fact["label"], evidence)
+        active = fact["active"]
+        visible = fact["visible"]
+        if active == "未確定":
+            active = review.decide(item_id + ".active", "初期表示時の活性", evidence, ("活性", "非活性", "条件付き(式)"))
+        if visible == "未確定":
+            visible = review.decide(item_id + ".visible", "初期表示時の表示", evidence, ("表示", "非表示", "条件付き(式)"))
+        if fact["text"]:
+            initial = fact["text"]
+        elif binding:
+            initial = review.decide(item_id + ".initial_value", "初期表示時の値", evidence)
+        else:
+            initial = "Blank"
+        kinds = {"Editor": "TextArea", "Picker": "ComboBox", "DatePicker": "Calendar",
+                 "Switch": "Checkbox", "CheckBox": "Checkbox", "Button": "Button",
+                 "ImageButton": "Button", "CollectionView": "Grid", "ListView": "Grid"}
+        kind = kinds.get(fact["kind"], "Input" if fact["kind"] in ENTRY_TYPES else "Label")
+        if fact["readonly"] and fact["kind"] in ENTRY_TYPES:
+            kind = "Label"
+        items.append({
+            **evidence, "no": item_id, "item_name": name, "item_type": kind, "area_ref": area["area_no"],
+            "screen_no": area["screen_no"], "initial_active": active, "initial_visible": visible,
+            "remarks": "読み取り専用" if fact["readonly"] else "",
+            "example": fact["text"], "binding_name": binding or "",
+        })
+        initializations.append({"no": item_id, "screen_no": area["screen_no"], "item_name": name,
+                                "active": active, "visible": visible, "initial_value": initial, "src": fact["src"]})
+    if not areas:
+        areas[("", "")] = {"area_no": "AR1", "area_name": "画面領域1", "screen_no": "1", "description": "画面全体"}
+    return {"areas": list(areas.values()), "items": items}, initializations
+
+
+def exchange_rows(draft, source_paths, layout, review, naming, uploads, unattached_uploads):
+    api_spec, db_operations, backends = [], [], {}
+    by_binding = {}
+    for item in layout["items"]:
+        by_binding.setdefault(item["binding_name"], []).append(item)
+    for index, operation in enumerate(draft["db_operations"], 1):
+        exchange = operation["api_endpoint"]
+        action = exchange["action"]
+        sites = [s for site in exchange["call_sites"] for s in ref(source_paths[site["file"]], site["line"])]
+        name = review.name(f"AP{index}.name", exchange.get("flow_label"), "",
+                           {"src": sites, "code": action, "constant": exchange.get("flow_label")})
+        req, resp, mappings, destinations = [], [], [], []
+        for field in exchange["request_fields"]:
+            key = field["field"]
+            label = review.name(f"AP{index}.request.{field['pos']}", key,
+                                "電文種別" if key == "Type" else "",
+                                {"src": sites, "field": field})
+            req.append({"name": label, "location": "body", "description": f"要求ファイルの第{field['pos']}項目",
+                        "source_expression": field["source"]})
+        for field in exchange["response_fields"]:
+            key = f"第{field['pos'] + 1}列"
+            label = review.name(f"AP{index}.response.{field['pos']}", None, "",
+                                {"src": sites, "field": field})
+            resp.append({"key": key, "name": label, "description": label, "display": field["display"]})
+            for binding in field["display"]:
+                if binding.get("screen") or binding["element"] == "dialog":
+                    target_path = source_paths.get(binding.get("screen"))
+                    refs = ref(target_path, binding["line"]) if target_path else sites
+                    destination = "ダイアログ" if binding["element"] == "dialog" else review.name(
+                        f"AP{index}.destination.{field['pos']}.{len(destinations)}", binding.get("path"), "",
+                        {"src": refs, "binding": binding})
+                    destinations.append({"key": key, "destination": destination, "src": refs})
+                    continue
+                candidates = by_binding.get(binding.get("path"), [])
+                for item in candidates:
+                    mappings.append({"api_field_path": key, "item_ref": item["no"],
+                                     "screen_no": item["screen_no"], "screen_area_no": item["area_ref"],
+                                     "screen_item_name": item["item_name"], "transform": "応答列を表示する",
+                                     "src": item["src"]})
+        description = f"ファイル連携を実行する（連携{index}）"
+        api = {"no": f"AP{index}", "method": "FTP", "path": naming.get("path", ""), "action": action,
+               "name": name, "description": description, "request_params": req, "response_items": resp,
+               "response_to_screen_mapping": mappings, "src": sites}
+        if resp and not mappings:
+            api["response_to_screen_mapping_none_reason"] = "ソースから確認できた反映先は連携の根拠欄に記録する"
+        api_spec.append(api)
+        for operation_type, label in (("WRITE", "要求ファイルの書込み"), ("READ", "応答ファイルの取得")):
+            db_operations.append({"id": f"DB{len(db_operations) + 1}", "operation_type": operation_type,
+                                  "dataset_name": label, "src": sites,
+                                  "api_endpoint": {"action": action, "trigger_events": exchange["trigger_events"]}})
+        backends[action] = {"process_id": f"BE{index}", "name": name, "overview": description,
+                            "endpoint": {"method": "FTP", "path": api["path"], "action": action},
+                            "request_spec": {"params": req}, "response_spec": {"items": resp},
+                            "called_by_front": [], "file_exchange": naming, "response_destinations": destinations,
+                            "src": sites,
+                            "processing": [{"step_no": "ST1", "kind": "external", "description": "要求ファイルを送信して応答ファイルを取得する"}],
+                            "error_patterns_none_reason": "ファイル連携のため、応答に HTTP 状態コードを持たない"}
+    if uploads or unattached_uploads:
+        index = len(api_spec) + 1
+        sites = [source for calls in uploads.values() for call in calls for source in call["src"]]
+        for source in unattached_uploads:
+            if source not in sites:
+                sites.append(source)
+            review.decide(f"AP{index}.upload.{source['line_start']}", "結果送信を起動する操作",
+                          {"src": [source]})
+        upload = naming.get("upload", {})
+        endpoint = {"method": "FTP", "path": upload.get("path", ""), "action": "result_upload"}
+        name = "結果ファイルの送信"
+        api_spec.append({"no": f"AP{index}", **endpoint, "name": name,
+                         "description": "処理結果をファイルで送信する", "src": sites,
+                         "request_params": [], "response_items": [], "response_to_screen_mapping": []})
+        db_operations.append({"id": f"DB{len(db_operations) + 1}", "operation_type": "WRITE", "dataset_name": name,
+                              "src": sites, "api_endpoint": {"action": endpoint["action"], "trigger_events": list(uploads)}})
+        backends[endpoint["action"]] = {"process_id": f"BE{index}", "name": name,
+                                       "overview": "結果をファイル連携先へ送る", "endpoint": endpoint,
+                                       "file_exchange": {**upload, "upload_only": True}, "called_by_front": [],
+                                       "processing": [{"step_no": "ST1", "kind": "external", "description": name}],
+                                       "error_patterns_none_reason": "ファイル連携のため、応答に HTTP 状態コードを持たない",
+                                       "src": sites}
+    return api_spec, db_operations, backends
+
+
+def ftp_naming(page, hashes):
+    services = Path(page).parent.parent / "Services"
+    naming = services / "PdaFileNaming.cs"
+    settings = services / "PdaIniSettings.cs"
+    service = services / "FtpService.cs"
+    if not all(p.is_file() for p in (naming, settings, service)):
+        return {}
+    contents = {}
+    for p in (naming, settings, service):
+        data = p.read_bytes()
+        hashes[str(p.resolve())] = sha256(data).hexdigest()
+        contents[p] = data.decode("utf-8-sig")
+    result = {}
+    matches = [(line, match) for line, text in enumerate(contents[naming].splitlines(), 1)
+               if (match := re.search(r'\$"(st_[^"]+)"', text))]
+    if (len(matches) == 1 and "CreateRequestFileName(" in contents[service]
+            and '"ed_"' in contents[naming] and '"SVRRCV"' in contents[settings]
+            and "ReceiveFolder" in contents[service]):
+        line, match = matches[0]
+        pattern = re.sub(r"\{[^{}]+\}", "*", match[1])
+        result = {"request": pattern, "response": "ed_" + pattern[3:],
+                  "path": "/SVRRCV/" + pattern, "src": ref(naming, line)}
+    uploads = [(line, hit[1]) for line, text in enumerate(contents[naming].splitlines(), 1)
+               if (hit := re.search(r'\$"(Up_[^"]+)"', text))]
+    if (len(uploads) == 1 and "CreateUploadFileName(" in contents[service]
+            and "SendFolder" in contents[service] and '"SVRSND"' in contents[settings]):
+        line, raw = uploads[0]
+        pattern = re.sub(r"\{[^{}]+\}", "*", raw)
+        result["upload"] = {"request": pattern, "path": "/SVRSND/" + pattern, "src": ref(naming, line)}
+    return result
+
+
+def process_rows(draft, implementation, layout, screen_name, apis, backends, review, source_paths, uploads):
+    events, fronts, details, groups = [], [], [], {}
+    ops = {api["action"]: api for api in apis}
+    captions = {"branch": "条件で処理を分ける", "exit": "処理を終了する",
+                "wait": "呼出先の完了を待つ", "assignment": "値を設定する"}
+    for i, event in enumerate(draft["events"], 1):
+        code, action = event["event_code"], event["action"]
+        event_id, front_id = f"EV{i}", f"FR{i}"
+        source = event["source"]
+        event_src = ref(source_paths.get(source["file"], source["file"]), source["line"])
+        implementation_row = implementation.get(code, {})
+        evidence = {"src": event_src + implementation_row.get("src", []), "handler": source["handler"]}
+        item = next((item for item in layout["items"] if event["ui_label"]
+                     and item["element"] == event["ui_label"]), None)
+        is_initial = code == "EV00"
+        group_name = "画面表示時" if is_initial else "画面操作"
+        group_kind = "auto" if is_initial else "screen_operation"
+        group = groups.setdefault(group_kind, {"kind": group_kind, "category": group_name, "triggers": []})
+        area = item["area_ref"] if item else layout["areas"][0]["area_no"]
+        label = ""
+        if item:
+            label = item["item_name"]
+        elif not is_initial:
+            literal_key = event["ui_label"] if re.fullmatch(r"F\d+|[.]", event["ui_label"] or "") else ""
+            label = f"{literal_key}キー" if literal_key else review.name(
+                event_id + ".label", event["ui_label"], "", evidence)
+        trigger = f"{screen_name}を表示する。" if is_initial else f"{screen_name}の[{item['no'] if item else area}]{label}で{action}する。"
+        overview = f"{action}時の処理を実行する（{i}）"
+        events.append({"event_code": code, "trigger": trigger, "action": action, "content": overview,
+                       "classification": "サーバー(ファイル連携)" if code in uploads else event["classification"],
+                       "src": event_src})
+        trigger_id = f"TR{i}"
+        group["triggers"].append({"trigger_no": trigger_id, "no": trigger_id, "event_ref": event_id,
+                                  "area_ref": area, "trigger": trigger, "description": trigger,
+                                  "front_refs": [front_id]})
+        if item and not item.get("event_ref"):
+            item["event_ref"] = event_id
+        steps = []
+        for fact in implementation_row.get("facts", []):
+            statement = fact["statement"]
+            if "UploadThenDownloadAsync(" in statement or fact in uploads.get(code, []):
+                continue
+            kind = fact["kind"]
+            description = review.decide(f"{front_id}.step.{fact['src'][0]['line_start']}",
+                                        "処理の業務上の内容", fact, fallback=captions[kind] + "（詳細未確定）")
+            steps.append({"kind": kind if kind == "branch" else "process", "description": description, "src": fact["src"]})
+        for call in draft["exchange_calls"].get(code, []):
+            if call["flow"] not in ops:
+                continue
+            api = ops[call["flow"]]
+            backend = backends[call["flow"]]
+            if front_id not in backend["called_by_front"]:
+                backend["called_by_front"].append(front_id)
+            source_ref = ref(source_paths[call["file"]], call["line"])
+            steps.append({"kind": "backend_call", "description": "要求ファイルを送信して応答を取得する",
+                          "backend_call": {"backend_ref": backend["process_id"]}, "src": source_ref})
+            mappings = api["response_to_screen_mapping"]
+            if mappings:
+                steps.append({"kind": "response_mapping", "description": "応答を画面項目に反映する",
+                              "response_mapping": {"backend_ref": backend["process_id"], "transport": "FTP", "mappings": mappings},
+                              "src": source_ref})
+        for call in uploads.get(code, []):
+            backend = backends["result_upload"]
+            if front_id not in backend["called_by_front"]:
+                backend["called_by_front"].append(front_id)
+            steps.append({"kind": "backend_call", "description": "結果ファイルを送信する",
+                          "backend_call": {"backend_ref": backend["process_id"]}, "src": call["src"]})
+        # Order steps within each source file. Across methods, the established call order is retained.
+        if steps and all(step.get("src") and step["src"][0]["file"] == steps[0]["src"][0]["file"] for step in steps):
+            steps.sort(key=lambda step: step["src"][0]["line_start"])
+        if not steps:
+            description = review.decide(front_id + ".details", "操作後に行う処理の内容", evidence)
+            steps.append({"kind": "process", "description": description, "src": evidence["src"]})
+        for j, step in enumerate(steps, 1):
+            step["step_no"] = f"ST{j}"
+        details.append({"event_code": code, "details": [s["description"] for s in steps], "src": evidence["src"]})
+        fronts.append({"process_id": front_id, "name": "初期表示" if is_initial else f"{label}の操作",
+                       "overview": overview, "area": next(a["area_name"] for a in layout["areas"] if a["area_no"] == area),
+                       "called_by_triggers": [{"group_kind": group_kind, "group_category": group_name, "trigger_no": trigger_id}],
+                       "steps": steps, "src": evidence["src"]})
+    return events, details, fronts, list(groups.values())
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("stage", choices=("prepare", "finish"))
+    parser.add_argument("page")
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("feature")
+    parser.add_argument("--project-config", type=Path)
+    parser.add_argument("--answers", type=Path)
+    args = parser.parse_args()
+    directory, feature = args.directory, args.feature
+    state_file = directory / "maui_merge.json"
+    target = directory / f"{feature}.json"
+    if args.stage == "finish":
+        state = read_json(state_file)
+        merged = read_json(target)
+        merged.update(state["sections"])
+        merged["meta"].update(state["meta"])
+        merged["meta"].pop("generated_at", None)
+        ids = {}
+        for i, event in enumerate(merged["events"], 1):
+            code, event_id = event.pop("event_code"), f"EV{i}"
+            ids[code] = event_id
+            event.update({"no": event_id, "legacy_event_code": code})
+        for proc in merged["event_processes"]:
+            proc["event_ref"] = ids[proc.pop("event_code")]
+        for op in merged["db_operations"]:
+            endpoint = op["api_endpoint"]
+            endpoint["trigger_events"] = [ids[key] for key in endpoint["trigger_events"]]
+        write_json(target, merged)
+        return
+
+    draft = read_json(directory / f"{feature}_maui_draft.json")
+    implementation, paths = processing_facts(draft)
+    title, facts = xaml_layout(args.page)
+    hashes = draft["input_hashes"]
+    uploads = {}
+    for code, method in implementation.items():
+        calls = [fact for fact in method["facts"] if re.search(r"\bUploadOnlyAsync\s*\(", fact["statement"])]
+        if calls:
+            uploads[code] = calls
+    attached = {(src["file"], src["line_start"]) for calls in uploads.values()
+                for call in calls for src in call["src"]}
+    unattached_uploads = []
+    for source in draft["source_files"]:
+        if not source.endswith(".cs"):
+            continue
+        lines = code_without_comments(Path(source).read_text(encoding="utf-8-sig")).splitlines()
+        for line, text in enumerate(lines, 1):
+            if (source, line) not in attached and re.search(r"^\s*await\s+[\w.]+\.UploadOnlyAsync\s*\(", text):
+                unattached_uploads.extend(ref(source, line))
+    naming = ftp_naming(args.page, hashes) if draft["db_operations"] or uploads or unattached_uploads else {}
+    messages = alert_messages(draft["source_files"], args.page, hashes)
+    project_config_bytes = args.project_config.read_bytes() if args.project_config else b"{}"
+    project = json.loads(project_config_bytes)
+    dictionary = project.get("maui_approved_names", {})
+    if not isinstance(dictionary, dict) or any(not business_name(value) for value in dictionary.values()):
+        raise ValueError("maui_approved_names の値には日本語の論理名が必要")
+    fingerprint = digest({"inputs": hashes, "project_config": sha256(project_config_bytes).hexdigest()})
+    approved = read_json(args.answers) if args.answers else {"input_hash": fingerprint, "answers": {}}
+    if (not isinstance(approved, dict) or set(approved) != {"input_hash", "answers"}
+            or approved["input_hash"] != fingerprint or not isinstance(approved["answers"], dict)
+            or any(not isinstance(value, str) for value in approved["answers"].values())):
+        raise ValueError("回答の形式または入力ハッシュが一致しない")
+    review = Review(fingerprint, dictionary, approved["answers"])
+    screen_name = review.name("screen_name", Path(args.page).stem, title, {"src": ref(args.page, 1)})
+    layout, initialization = layout_data(facts, review)
+    apis, db_ops, backends = exchange_rows(draft, paths, layout, review, naming, uploads, unattached_uploads)
+    events, details, fronts, groups = process_rows(
+        draft, implementation, layout, screen_name, apis, backends, review, paths, uploads)
+    validations = [{"no": f"VL{i}", "field": item["item_name"], "rule": f"最大{fact['max_length']}文字",
+                    "applied_when": "画面入力時", "kind": "入力長", "src": item["src"]}
+                   for i, (item, fact) in enumerate(zip(layout["items"], facts), 1)
+                   if fact["max_length"].isdigit() and fact["kind"] in ENTRY_TYPES and not fact["readonly"]]
+    for i, unknown in enumerate(draft["unresolved"], 1):
+        review.decide(f"extraction.{i}", "未確定の操作または連携を確認する", {**unknown,
+                      "src": ref(paths.get(unknown["file"], unknown["file"]), unknown["line"])})
+    pending = review.export(directory)
+    parts, unknown = split_partials({"screen_layout": layout, "events": events, "event_processes": details,
+                                     "validations_frontend": validations, "messages_backend": messages,
+                                     "api_spec": apis, "db_operations": db_ops})
+    if unknown:
+        raise ValueError(f"共通 partial に所属しない欄: {unknown}")
+    for key, value in parts.items():
+        write_json(directory / f"_partial_{key}.json", value)
+    write_json(directory / f"{feature}_screen_config.json", {
+        "feature_name": feature, "screen_name": screen_name, "source_files": draft["source_files"],
+        "source_html_path": "", "project_root": str(Path(args.page).parent.parent),
+    })
+    write_json(directory / f"{feature}_project_config.json", project)
+    write_json(state_file, {
+        "meta": {"frontend_files": [{"file": Path(file).name, "path": file, "type": "xaml" if file.endswith(".xaml") else "cs",
+                                     "description": "画面定義" if file.endswith(".xaml") else "画面の実装"}
+                                    for file in draft["source_files"]],
+                 "screen_name": screen_name, "source_kind": "maui"},
+        "sections": {"initialization": {"overview": events[0]["content"], "items": initialization},
+                     "trigger_groups": groups, "front_processes": fronts, "backend_processes": list(backends.values()),
+                     "maui_review": {"pending": [{"id": q["id"], "question": q["question"],
+                                                  "src": q["evidence"].get("src", [])} for q in pending],
+                                     "accepted": [{"question": q["question"], "answer": q["answer"],
+                                                   "src": q["evidence"].get("src", [])}
+                                                  for q in review.questions.values() if "answer" in q],
+                                     "input_hash": fingerprint, "input_hashes": hashes,
+                                     "extractor_unresolved": len(draft["unresolved"])}},
+    })
+
+
+if __name__ == "__main__":
+    main()

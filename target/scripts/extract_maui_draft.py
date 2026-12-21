@@ -20,7 +20,10 @@
 7. FTP 交換: 流れ名は db_operations に残すだけ。要求(st_)と応答(ed_)の対、結果送信(Up_)、db_operations の分け方は、このスクリプトは作らず、prompts/_MAUI.md の §2 に従って書く。
 """
 import argparse
+from contextvars import ContextVar
+from hashlib import sha256
 import json
+from pathlib import Path
 import os
 import re
 import sys
@@ -49,9 +52,21 @@ TAP_ELEMENTS = {"Button", "TapGestureRecognizer"}
 MAX_DEPTH = 4
 
 
+_inputs = ContextVar("maui_inputs", default=None)
+
+
+def read_input(path):
+    path = Path(path).resolve()
+    inputs = _inputs.get()
+    if inputs is None:
+        return path.read_bytes()
+    if path not in inputs:
+        inputs[path] = path.read_bytes()
+    return inputs[path]
+
+
 def read_lines(path):
-    with open(path, encoding="utf-8") as f:
-        return f.read().splitlines()
+    return read_input(path).decode("utf-8-sig").splitlines()
 
 
 def command_name(value):
@@ -106,8 +121,7 @@ def xaml_lines_no_comments(path):
     WHY: 行番号を値の文字列で探すとき、コメントの中の同じ文字列に当たらないようにするため。
     呼出元: xaml_items()・xaml_bindings()。
     """
-    with open(path, encoding="utf-8") as f:
-        src = f.read()
+    src = read_input(path).decode("utf-8-sig")
     blank = re.sub(r"<!--.*?-->", lambda m: re.sub(r"[^\n]", " ", m.group(0)), src, flags=re.S)
     return blank.splitlines()
 
@@ -137,7 +151,7 @@ def xaml_items(path):
     key は ACTION_BY_ATTR を引く語。x:Name があるときや上記に当たらないときは属性名のまま。
     """
     text = xaml_lines_no_comments(path)
-    root = ET.parse(path).getroot()
+    root = ET.fromstring(read_input(path))
     parent = {c: p for p in root.iter() for c in p}
 
     def owner_of(node):
@@ -191,7 +205,7 @@ def xaml_bindings(path):
     呼出先: xaml_lines_no_comments・find_line・ET・local_name・X_NAME。この変更では既存の経路(main など)には接続していない。
     """
     text = xaml_lines_no_comments(path)
-    root = ET.parse(path).getroot()
+    root = ET.fromstring(read_input(path))
     items = []
     used = {}
     for el in root.iter():
@@ -846,7 +860,10 @@ def assemble(screen_rows):
                                        "call_sites": v["call_sites"], "flow_label": v["flow_label"],
                                        "request_fields": v["request_fields"],
                                        "response_fields": v["response_fields"]}} for k, v in ops.items()]
-    return {"events": events, "db_operations": db_operations, "event_processes": processes}
+    exchanges = {r["code"]: [{k: v for k, v in f.items() if k != "field_notes"}
+                            for f in r["flows"]] for r in screen_rows}
+    return {"events": events, "db_operations": db_operations, "event_processes": processes,
+            "exchange_calls": exchanges}
 
 
 def vm_sources(xaml_path, project_root):
@@ -856,7 +873,7 @@ def vm_sources(xaml_path, project_root):
     WHY: 1つの .cs に複数のクラスが並ぶ（InquiryResultViewModel.cs に基底と派生2つ）。ファイル名の規則では見つからない。
     呼出元: page_sources()。呼出先: なし。
     """
-    name = ET.parse(xaml_path).getroot().attrib.get(X_DATA_TYPE, "").split(":")[-1].strip()
+    name = ET.fromstring(read_input(xaml_path)).attrib.get(X_DATA_TYPE, "").split(":")[-1].strip()
     vm_dir = os.path.join(project_root, "ViewModels")
     if not name or not os.path.isdir(vm_dir):
         return []
@@ -895,17 +912,28 @@ def page_sources(xaml_path):
     return srcs
 
 
-def run_one(screen, srcs, out_path):
+def run_one(screen, srcs, out_path, *, discover=False, config=None):
     """1画面を解析し、下書きを out_path に書く。戻りは (events の件数, unresolved の件数)。
 
     呼出元: main()・run_dir()。呼出先: build_rows()・load_cs_units()・assemble()。
     """
-    rows, unresolved = build_rows(
-        screen,
-        [s for s in srcs if s.lower().endswith(".xaml")],
-        load_cs_units([s for s in srcs if s.lower().endswith(".cs")]))
-    out = assemble(rows)
-    out["unresolved"] = unresolved
+    inputs = {}
+    token = _inputs.set(inputs)
+    try:
+        if config:
+            read_input(config)
+        if discover:
+            srcs = list(dict.fromkeys(srcs + [p for s in srcs if s.lower().endswith(".xaml")
+                                             for p in page_sources(s)]))
+        xaml_files = [s for s in srcs if s.lower().endswith(".xaml")]
+        units = load_cs_units([s for s in srcs if s.lower().endswith(".cs")])
+        rows, unresolved = build_rows(screen, xaml_files, units)
+        out = assemble(rows)
+        out["unresolved"] = unresolved
+        out["source_files"] = srcs
+        out["input_hashes"] = {str(path): sha256(data).hexdigest() for path, data in sorted(inputs.items())}
+    finally:
+        _inputs.reset(token)
     with open(out_path, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, indent=2)
     return len(out.get("events", [])), len(unresolved)
@@ -926,9 +954,9 @@ def run_dir(views_dir, out_dir):
         screen = name[: -len(".xaml")]
         try:
             n_events, n_unresolved = run_one(
-                screen, page_sources(os.path.join(views_dir, name)),
-                os.path.join(out_dir, screen + "_maui_draft.json"))
-        except ET.ParseError as e:
+                screen, [os.path.realpath(os.path.join(views_dir, name))],
+                os.path.join(out_dir, screen + "_maui_draft.json"), discover=True)
+        except (OSError, UnicodeError, ET.ParseError) as e:
             print(f"[入力不正] {name}: XAML の解析に失敗: {e}")
             code = 2
             continue
@@ -947,10 +975,16 @@ def main(argv=None):
     p.add_argument("--out", help="--config・--page の出力 JSON のパス")
     p.add_argument("--out-dir", help="--dir の出力フォルダ")
     p.add_argument("--screen-name", help="--page の画面名。既定は XAML のファイル名（拡張子を除く）")
+    p.add_argument("--source", action="append", default=[], help="追加の C# ソース。複数指定可")
+    p.add_argument("--explicit-only", action="store_true", help="--config の指定ファイルだけで抽出を再現する")
     args = p.parse_args(argv)
     if sum(1 for m in (args.config, args.page, args.dir) if m) != 1:
         print("[入力不正] --config・--page・--dir のどれか1つを指定する", file=sys.stderr)
         return 2
+    if (args.explicit_only and not args.config) or (args.dir and args.source):
+        p.error("--explicit-only は --config 専用。--source は単画面専用")
+    if any(not source.lower().endswith(".cs") for source in args.source):
+        p.error("--source は C# のパスを指定する")
     if args.dir:
         if not args.out_dir:
             print("[入力不正] --dir には --out-dir が要る", file=sys.stderr)
@@ -961,23 +995,26 @@ def main(argv=None):
         return 2
     try:
         if args.page:
-            srcs = page_sources(args.page)
+            srcs = [args.page]
             screen = args.screen_name or os.path.splitext(os.path.basename(args.page))[0]
         else:
             with open(args.config, encoding="utf-8") as f:
                 cfg = json.load(f)
             screen = cfg.get("screen_name", "")
-            srcs = [os.path.expanduser(os.path.expandvars(s)) for s in cfg.get("source_files", []) if s]
+            srcs = [str(Path(args.config).resolve().parent / os.path.expanduser(os.path.expandvars(s)))
+                    for s in cfg.get("source_files", []) if s]
+        srcs = list(dict.fromkeys(os.path.realpath(os.path.expanduser(os.path.expandvars(s)))
+                                  for s in srcs + args.source))
     except (OSError, json.JSONDecodeError, ET.ParseError) as e:
         print(f"[入力不正] {e}", file=sys.stderr)
         return 2
     missing = [s for s in srcs if not os.path.isfile(s)]
-    if not screen or not srcs or missing:
+    if not screen or not any(s.lower().endswith(".xaml") for s in srcs) or missing:
         print(f"[入力不正] screen_name が無いか、source_files が空か無いファイルがある: {missing}", file=sys.stderr)
         return 2
     try:
-        _, n_unresolved = run_one(screen, srcs, args.out)
-    except ET.ParseError as e:
+        _, n_unresolved = run_one(screen, srcs, args.out, discover=not args.explicit_only, config=args.config)
+    except (OSError, UnicodeError, ET.ParseError) as e:
         print(f"[入力不正] XAML の解析に失敗: {e}", file=sys.stderr)
         return 2
     return 1 if n_unresolved else 0

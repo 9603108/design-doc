@@ -2162,7 +2162,9 @@ function sectionFrontProcesses(frontProcesses, opts = {}) {
           const bid = rm.backend_ref || rm.backend_id || '';
           const mappings = rm.mappings || [];
           blocks.push(h6(`${prefix}.${areaIdx}.${procIdx}.${sub} [${bid}] レスポンス → 画面項目マッピング`));
-          blocks.push(p(`[${bid}] が返した JSON レスポンス（→ §5.2 該当バック処理の出力表を参照）の各キーを画面項目にどう載せるか。フロント側の変換のみ記載（書式整形・抽出・配列展開等）。バック側の変換は §5.2 該当 [BE#] 出力表「変換」列を参照。`));
+          blocks.push(p(rm.transport === 'FTP'
+            ? `[${bid}] の応答ファイルから画面に反映する列を示します。`
+            : `[${bid}] が返した JSON レスポンス（→ §5.2 該当バック処理の出力表を参照）の各キーを画面項目にどう載せるか。フロント側の変換のみ記載（書式整形・抽出・配列展開等）。バック側の変換は §5.2 該当 [BE#] 出力表「変換」列を参照。`));
           if (mappings.length === 0) {
             blocks.push(p('（マッピング未定義）'));
             continue;
@@ -2182,7 +2184,7 @@ function sectionFrontProcesses(frontProcesses, opts = {}) {
             ];
           });
           blocks.push(buildTable(
-            ['No', '画面項目', 'APIフィールド', 'JS 変換'],
+            rm.transport === 'FTP' ? ['No', '画面項目', '応答列', '反映内容'] : ['No', '画面項目', 'APIフィールド', 'JS 変換'],
             mapRows,
             [1, 6, 5, 4]
           ));
@@ -2249,6 +2251,12 @@ function buildInitItemsBlocks(init, areas) {
  *           called_by_front[] からフロント呼出元（§6.1 F00X）への逆参照リンク表示
  *           1 endpoint = 1 process が原則
  */
+function mauiSourceNote(refs = []) {
+  if (!refs.length) return '';
+  const sources = refs.map(ref => `${path.basename(ref.file)}:${ref.line_start}`);
+  return `（参照: ${[...new Set(sources)].join('、')}）`;
+}
+
 function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
   const { prefix = '5.2' } = opts;
   if (!backendProcesses || backendProcesses.length === 0) return [];
@@ -2291,6 +2299,31 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
 
     // エンドポイント
     const ep = bp.endpoint || {};
+    if (ep.method === 'FTP' && bp.file_exchange) {
+      const exchange = bp.file_exchange;
+      const rows = exchange.upload_only
+        ? [['結果ファイルの書込み・送信', exchange.request || '未確定']]
+        : [['要求ファイルの書込み・送信', exchange.request || '未確定'],
+          ['応答ファイルの取得', exchange.response || '未確定']];
+      blocks.push(buildTable(['連携手順', 'ファイル名の形式'], rows, [7, 9]));
+      if (ep.path) blocks.push(p(`送信先: ${ep.path}`));
+      if (exchange.src && exchange.src.length) blocks.push(p(mauiSourceNote(exchange.src)));
+      const request = (bp.request_spec || {}).params || [];
+      const response = (bp.response_spec || {}).items || [];
+      if (request.length) {
+        blocks.push(buildTable(['要求項目', 'ファイル内の位置'],
+          request.map(item => [item.name, item.description]), [8, 8]));
+      }
+      if (response.length) {
+        blocks.push(buildTable(['応答列', '論理名'],
+          response.map(item => [item.key, item.name]), [8, 8]));
+      }
+      if (bp.response_destinations && bp.response_destinations.length) {
+        blocks.push(buildTable(['応答列', '表示先', '根拠'],
+          bp.response_destinations.map(item => [item.key, item.destination, mauiSourceNote(item.src)]), [3, 6, 7]));
+      }
+      continue;
+    }
     blocks.push(p(`エンドポイント: ${ep.method || ''} ${ep.path || ''} [${ep.action || ''}] / 認証: ${ep.auth || ''}`));
 
     // v49: 【リクエスト仕様】→【①リクエスト受信】に再構成
@@ -4255,6 +4288,7 @@ function main() {
     throw new Error(`meta.feature_name 未設定: 中間 JSON（${INPUT_JSON}）の meta.feature_name に機能名を入れてください`);
   }
   const featureName = meta.feature_name;
+  const documentName = meta.source_kind === 'maui' ? (meta.screen_name || featureName) : featureName;
   // A2（2026-07-18）: project_config.json の docx_output.toc_depth を目次深度に反映（既定 '1-3'、現行互換）。
   const projectConfig = loadProjectConfig(featureName);
   // 2026-10-05 汎用化: 本文フォント・本文サイズ・禁止語を project_config から決める。
@@ -4286,7 +4320,7 @@ function main() {
   const children = [];
 
   // H1 + TOC
-  children.push(h1(`${featureName} ${docTitle}`));
+  children.push(h1(`${documentName} ${docTitle}`));
   children.push(new Paragraph({
     children: [new TextRun({
       text: '目次',
@@ -4329,6 +4363,14 @@ function main() {
   children.push(...sectionMessages(data.messages, { prefix: '6', errorCodeByMessageId: buildErrorCodeByMessageId(data) }));
   // A2（2026-07-18）: 巻末 ID 索引。目次(TOC)が個別処理(h4/h5)を拾わない代わりに、
   // 全 ID をクリック1回で該当箇所へジャンプできる逆引き表として提供する。
+  if (meta.source_kind === 'maui') {
+    const pending = (data.maui_review && data.maui_review.pending) || [];
+    if (pending.length > 0) {
+      children.push(h2('未確定の点'));
+      const rows = pending.map(row => [row.id, row.question, mauiSourceNote(row.src)]);
+      children.push(buildTable(['確認番号', '確認事項', '根拠'], rows, [3, 7, 6]));
+    }
+  }
   children.push(...sectionIdIndex(data));
 
   // ヘッダー/フッター
@@ -4337,7 +4379,7 @@ function main() {
     children: [new Paragraph({
       children: [
         new TextRun({ text: '\t', font: FONT_BODY, size: SIZE_BODY }),
-        new TextRun({ text: `${featureName} ${docTitle}`, font: FONT_BODY, size: SIZE_BODY, italics: true })
+        new TextRun({ text: `${documentName} ${docTitle}`, font: FONT_BODY, size: SIZE_BODY, italics: true })
       ],
       tabStops: [{ type: TabStopType.RIGHT, position: CONTENT_WIDTH }],
       alignment: AlignmentType.LEFT
@@ -4366,7 +4408,7 @@ function main() {
   // Document
   const doc = new Document({
     creator: 'design-doc skill',
-    title: `${featureName} ${docTitle}`,
+    title: `${documentName} ${docTitle}`,
     // 2026-10-06: フォーマットの版は本文から外し、文書のプロパティ（docProps/core.xml の dc:description）に残す。
     description: `フォーマット ${formatVersion}`,
     // A2（2026-07-18）: TOC を開いた瞬間に自動更新させる。旧版は「F9 で更新してください」という

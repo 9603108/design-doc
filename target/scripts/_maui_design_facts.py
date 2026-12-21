@@ -1,0 +1,297 @@
+"""Source facts used by the MAUI design document composer."""
+import json
+import re
+from hashlib import sha256
+from pathlib import Path
+from xml.parsers import expat
+
+from extract_maui_draft import body_end, find_methods, load_cs_units, method_candidates
+
+
+XAML_NS = "http://schemas.microsoft.com/winfx/2009/xaml"
+ENTRY_TYPES = {"Entry", "AppEntry", "Editor", "SearchBar", "Picker", "DatePicker", "Switch", "CheckBox"}
+LEAF_TYPES = {"Button", "Label", "Image", "ImageButton", "ActivityIndicator", "ProgressBar",
+              "AppHeader", "AppActionBar", "CollectionView", "ListView", "WebView", "BoxView"}
+TEXT_KEYS = ("Text", "Title", "Placeholder", "Content", "Description", "Name")
+HIDDEN_CONTEXTS = {"Resources", "ResourceDictionary", "Style", "Setter", "Triggers", "Behaviors"}
+CSHARP_STRING = r'"(?:[^"\\]|\\.)*"'
+
+
+def code_without_comments(text):
+    comments = re.compile(rf'{CSHARP_STRING}|@"(?:[^"]|"")*"|//[^\n]*|/\*[\s\S]*?\*/')
+    return comments.sub(lambda match: re.sub(r"[^\n]", " ", match[0])
+                        if match[0].startswith(("//", "/*")) else match[0], text)
+
+
+def ref(file, line, end=None):
+    return [{"file": str(file), "line_start": line, "line_end": end or line}] if line else []
+
+
+def literal(value):
+    return value.strip() if value and not value.lstrip().startswith("{") else ""
+
+
+def binding_path(value):
+    if not value or not value.startswith("{Binding"):
+        return None
+    result = re.search(r"Path=([^,}\s]+)", value) or re.match(r"\{Binding\s+([A-Za-z_][\w.\[\]]*)\s*(?:,|\})", value)
+    return result.group(1) if result else None
+
+
+def xaml_layout(page):
+    """Extract actual element/attribute locations, ignoring resources and style definitions."""
+    parser = expat.ParserCreate(namespace_separator=" ")
+    nodes, stack, all_nodes = [], [], []
+
+    def start(tag, attrs):
+        kind = tag.rsplit(" ", 1)[-1]
+        parent = stack[-1] if stack else None
+        excluded = kind.rsplit(".", 1)[-1] in HIDDEN_CONTEXTS or (parent and parent["excluded"])
+        node = {"kind": kind, "attrs": attrs, "line": parser.CurrentLineNumber,
+                "parent": parent, "excluded": excluded, "children": [],
+                "custom": tag.startswith(("clr-namespace:", "using:"))}
+        if parent:
+            parent["children"].append(node)
+        stack.append(node)
+        all_nodes.append(node)
+        if not excluded:
+            nodes.append(node)
+
+    parser.StartElementHandler = start
+    parser.EndElementHandler = lambda _tag: stack.pop()
+    with Path(page).open("rb") as source:
+        parser.ParseFile(source)
+
+    def contains(root, target):
+        while target:
+            if target is root:
+                return True
+            target = target["parent"]
+        return False
+
+    def state(node, key, true_word, false_word):
+        uncertain = False
+        while node:
+            attrs = node["attrs"]
+            value = attrs.get(key, "").lower()
+            dynamic = node["custom"] or bool(attrs.get("Style"))
+            # A merged external dictionary may supply an implicit style for this node.
+            for resource in all_nodes:
+                if resource["kind"] != "ResourceDictionary" or not resource["attrs"].get("Source"):
+                    continue
+                owner = resource["parent"]
+                while owner and owner["excluded"]:
+                    owner = owner["parent"]
+                if owner and contains(owner, node):
+                    dynamic = True
+            for setter in all_nodes:
+                if setter["kind"] != "Setter" or setter["attrs"].get("Property", "").rsplit(".", 1)[-1] != key:
+                    continue
+                target = setter["attrs"].get("TargetName")
+                owner = setter["parent"]
+                while owner and owner["excluded"]:
+                    owner = owner["parent"]
+                style = setter["parent"]
+                while style and style["kind"] != "Style":
+                    style = style["parent"]
+                if target:
+                    dynamic |= target == attrs.get(f"{XAML_NS} Name")
+                elif style and owner and contains(owner, node):
+                    if not style["attrs"].get(f"{XAML_NS} Key"):
+                        target_type = style["attrs"].get("TargetType", "").split(":")[-1]
+                        dynamic |= target_type == node["kind"] or not target_type or node["custom"]
+                elif owner is node:
+                    dynamic = True
+            for style in all_nodes:
+                if style["kind"] != "Style" or not style["attrs"].get("BasedOn") or style["attrs"].get(f"{XAML_NS} Key"):
+                    continue
+                owner = style["parent"]
+                while owner and owner["excluded"]:
+                    owner = owner["parent"]
+                target_type = style["attrs"].get("TargetType", "").split(":")[-1]
+                if owner and contains(owner, node) and (target_type == node["kind"] or not target_type or node["custom"]):
+                    dynamic = True
+            dynamic |= any(child["kind"].endswith(".Triggers") for child in node["children"])
+            if value == "false" and not dynamic:
+                return false_word
+            uncertain |= dynamic or bool(value and value != "true" and value != "false")
+            node = node["parent"]
+        return "未確定" if uncertain else true_word
+
+    def display(node):
+        attrs = node["attrs"]
+        return next((literal(attrs.get(key)) for key in TEXT_KEYS if literal(attrs.get(key))), "")
+
+    title = literal(nodes[0]["attrs"].get("Title"))
+    if not title:
+        title = next((display(n) for n in nodes if n["kind"] == "AppHeader" and display(n)), "")
+    items = []
+    for node in nodes:
+        attrs, kind = node["attrs"], node["kind"]
+        if kind not in ENTRY_TYPES | LEAF_TYPES and not any(k in attrs for k in ("Command", "ReturnCommand", "Clicked")):
+            continue
+        if kind == "Label" and not any(k in attrs for k in ("Text", "FormattedText")):
+            continue
+        text = display(node)
+        label = text
+        label_src = []
+        if (kind == "Label" and not label and binding_path(attrs.get("Text"))
+                and attrs.get("Style") == "{StaticResource ValueLabelStyle}" and node["parent"]
+                and node["parent"]["kind"] == "Grid"):
+            siblings = [s for s in node["parent"]["children"] if not s["excluded"]]
+            if len(siblings) == 2 and siblings[1] is node:
+                caption = siblings[0]
+                cattrs = caption["attrs"]
+                if (caption["kind"] == "Label" and literal(cattrs.get("Text"))
+                        and cattrs.get("Style") == "{StaticResource FieldLabelStyle}"
+                        and cattrs.get("Grid.Row", "0") == attrs.get("Grid.Row", "0")
+                        and cattrs.get("Grid.Column") == "0" and attrs.get("Grid.Column") == "1"
+                        and all(s["attrs"].get(span, "1") == "1" for s in siblings
+                                for span in ("Grid.RowSpan", "Grid.ColumnSpan"))):
+                    label = literal(cattrs["Text"])
+                    label_src = ref(page, caption["line"])
+        if kind in ENTRY_TYPES and not label and node["parent"]:
+            siblings = node["parent"]["children"]
+            labels = [display(s) for s in siblings if s["kind"] == "Label" and display(s)
+                      and s["attrs"].get("Grid.Row", "0") == attrs.get("Grid.Row", "0")]
+            if len(labels) == 1:
+                label = labels[0]
+        ancestor = node
+        placement = []
+        while ancestor:
+            local = [ancestor["attrs"].get(k, "") for k in ("Grid.Row", "Grid.Column")]
+            if any(local):
+                placement.insert(0, local)
+            ancestor = ancestor["parent"]
+        items.append({
+            "kind": kind, "name": attrs.get(f"{XAML_NS} Name"), "label": label,
+            "text": next((literal(attrs.get(k)) for k in ("Text", "Title", "Content") if literal(attrs.get(k))), ""),
+            "binding": next((attrs[k] for k in ("Text", "ItemsSource", "SelectedItem", "Value", "IsChecked")
+                             if binding_path(attrs.get(k))), ""),
+            "placement": placement, "command": attrs.get("Command") or attrs.get("ReturnCommand"),
+            "readonly": attrs.get("IsReadOnly", "").lower() == "true",
+            "max_length": attrs.get("MaxLength", ""),
+            "active": state(node, "IsEnabled", "活性", "非活性"),
+            "visible": state(node, "IsVisible", "表示", "非表示"),
+            "src": ref(page, node["line"]) + label_src,
+        })
+        if kind == "AppActionBar":
+            bar = items[-1]
+            for key, value in attrs.items():
+                if not re.fullmatch(r"F\d+Text", key) or not literal(value):
+                    continue
+                items.append({**bar,
+                    "kind": "Button", "name": key[:-4], "label": literal(value), "text": literal(value)})
+    return title, items
+
+
+def implementation_end(unit, method):
+    """Find the boundary of an ordinary C# block or expression-bodied method."""
+    start = method["line"] - 1
+    lines = unit["lines"][start:body_end(unit, method)]
+    text = "\n".join(lines)
+    tokens = re.compile(r'//[^\n]*|/\*[\s\S]*?\*/|@"(?:[^"]|"")*"|"(?:[^"\\]|\\.)*"'
+                        r"|'(?:[^'\\]|\\.)*'|=>|[{};]")
+    depth = 0
+    expression = False
+    for token in tokens.finditer(text):
+        value = token[0]
+        if value == "=>":
+            expression |= depth == 0
+        elif value == "{":
+            depth += 1
+        elif value == "}":
+            depth -= 1
+            if depth <= 0 and not expression:
+                return start + text.count("\n", 0, token.start()) + 1
+        elif value == ";" and depth == 0 and expression:
+            return start + text.count("\n", 0, token.start()) + 1
+    return method["line"]
+
+
+def processing_facts(draft):
+    """Resolve direct handlers and preserve lexical order of recognized statements."""
+    units = load_cs_units(p for p in draft["source_files"] if p.lower().endswith(".cs"))
+    by_name = {unit["file"]: unit["path"] for unit in units}
+    for name in draft["input_hashes"]:
+        by_name.setdefault(Path(name).name, name)
+    implementations = {}
+    for event in draft["events"]:
+        handler = event["source"]["handler"]
+        if not handler:
+            continue
+        hits = []
+        for candidate in method_candidates(handler):
+            hits = find_methods(units, candidate)
+            if hits:
+                break
+        if len(hits) > 1:
+            own = [hit for hit in hits if hit[0]["file"] == event["source"]["file"]]
+            if len(own) == 1:
+                hits = own
+        if len(hits) != 1:
+            continue
+        unit, method = hits[0]
+        start, end = method["line"], implementation_end(unit, method)
+        facts = []
+        code = code_without_comments("\n".join(unit["lines"][start:end]))
+        for line, raw in enumerate(code.splitlines(), start + 1):
+            statement = raw.strip()
+            kind = next((kind for pattern, kind in (
+                (r"(?:else\b|if\s*\(|switch\s*\(|case\s+)", "branch"),
+                (r"(?:return|throw)\b", "exit"),
+                (r"(?:var\s+\w+\s*=\s*)?await\b", "wait"),
+                (r"(?:this\.)?\w+(?:\.\w+)*\s*=(?!=)", "assignment"),
+            ) if re.match(pattern, statement)), None)
+            if kind:
+                facts.append({"kind": kind, "statement": statement, "src": ref(unit["path"], line)})
+        implementations[event["event_code"]] = {"src": ref(unit["path"], start, end), "facts": facts}
+    return implementations, by_name
+
+
+def alert_messages(source_files, page, hashes):
+    """Read the second argument of known dialog calls when it is a literal or a constant."""
+    csharp_string = CSHARP_STRING
+    argument = rf"({csharp_string}|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)"
+    alert = re.compile(rf"\b(ShowAlertAsync|ShowErrorAsync|ShowWarningAsync|ShowConfirmAsync|DisplayAlert)\s*\("
+                       rf"\s*(?:{csharp_string}|[\w.]+)\s*,\s*{argument}\s*[,)]")
+    project = Path(page).parent.parent
+    project_files = {}
+    messages = {}
+    for source_file in source_files:
+        if not source_file.lower().endswith(".cs"):
+            continue
+        text = code_without_comments(Path(source_file).read_text(encoding="utf-8-sig"))
+        for match in alert.finditer(text):
+            call, raw = match.groups()
+            sources = ref(source_file, text.count("\n", 0, match.start()) + 1)
+            if not raw.startswith('"'):
+                owner, *_, field = raw.split(".")
+                if owner not in project_files:
+                    project_files[owner] = [file for file in project.rglob(owner + ".cs")
+                                            if not {"obj", "bin", "Tests", ".git"}.intersection(file.relative_to(project).parts)]
+                files = project_files[owner]
+                if len(files) != 1:
+                    continue
+                constant = files[0]
+                data = constant.read_bytes()
+                hashes[str(constant.resolve())] = sha256(data).hexdigest()
+                constant_text = data.decode("utf-8-sig")
+                constants = list(re.finditer(rf"\bconst\s+string\s+{re.escape(field)}\s*=\s*({csharp_string})\s*;",
+                                             constant_text))
+                if len(constants) != 1:
+                    continue
+                raw = constants[0][1]
+                sources += ref(constant, constant_text.count("\n", 0, constants[0].start()) + 1)
+            try:
+                message = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            if message:
+                severity = {"ShowErrorAsync": "error", "ShowWarningAsync": "warning"}.get(call, "info")
+                row = messages.setdefault((message, severity), {"message": message, "severity": severity, "src": []})
+                row["src"].extend(source for source in sources if source not in row["src"])
+    for i, message in enumerate(messages.values(), 1):
+        prefix = {"error": "E", "warning": "W", "info": "I"}[message["severity"]]
+        message["message_id"] = message["code"] = f"MS{prefix}{i:05d}"
+    return list(messages.values())

@@ -1,0 +1,166 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const root = path.resolve(__dirname, '..');
+const scripts = path.join(root, 'target/scripts');
+const config = path.join(root, 'target/intermediate/InquiryShelf_screen_config.json');
+const json = file => JSON.parse(fs.readFileSync(file, 'utf8'));
+const page = json(config).source_files[0];
+const views = path.dirname(page);
+
+function run(command, args, expected, env = process.env) {
+    const result = spawnSync(command, args, { cwd: root, env, encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 });
+    if (result.error) throw result.error;
+    if (expected !== undefined) {
+        assert.equal(result.status, expected, result.stdout + result.stderr);
+    }
+    return result;
+}
+
+function xmlPart(docx, part = 'word/document.xml') {
+    return run('python3', ['-c', 'import sys,zipfile; print(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]).decode())',
+        docx, part], 0).stdout;
+}
+
+function generatedFile(location, feature, kind, file) {
+    return path.join(location, feature, kind, file);
+}
+
+const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'maui-design-test-'));
+try {
+    const extractor = path.join(scripts, 'extract_maui_draft.py');
+    const exact = path.join(temp, 'explicit.json');
+    const automatic = path.join(temp, 'automatic.json');
+    const merged = path.join(temp, 'merged.json');
+    const all = path.join(temp, 'all');
+    run('python3', [extractor, '--config', config, '--explicit-only', '--out', exact], 1);
+    run('python3', [extractor, '--page', page, '--out', automatic], 0);
+    run('python3', [extractor, '--config', config, '--out', merged], 0);
+    assert.deepEqual([json(exact).events.length, json(exact).unresolved.length], [1, 4]);
+    assert.deepEqual([json(automatic).events.length, json(automatic).unresolved.length], [5, 0]);
+    assert.deepEqual(json(automatic).events, json(merged).events);
+    const batch = run('python3', [extractor, '--dir', views, '--out-dir', all], 1);
+    console.log(batch.stdout);
+    const drafts = fs.readdirSync(all).map(file => json(path.join(all, file)));
+    assert.deepEqual([
+        drafts.length,
+        drafts.reduce((sum, draft) => sum + draft.events.length, 0),
+        drafts.reduce((sum, draft) => sum + draft.unresolved.length, 0),
+        drafts.filter(draft => draft.unresolved.length === 0).length,
+    ], [27, 138, 22, 24]);
+    const output = path.join(temp, 'design');
+    const batchStart = performance.now();
+    const generation = run(process.execPath, [path.join(scripts, 'generate_design.js'), '--dir', views, '--all',
+        '--output', output]);
+    const summary = JSON.parse(generation.stdout);
+    for (const result of summary.results.filter(result => result.status === 'failed')) {
+        const log = fs.readFileSync(path.join(result.directory, 'pipeline.log'), 'utf8');
+        const errors = log.split('\n').filter(line => /\[ERROR\]|Error:|^FATAL:/.test(line));
+        console.log(path.basename(result.page), result.error, errors.slice(0, 10));
+    }
+    console.log(JSON.stringify({ screens: summary.screens, failed: summary.failed, review: summary.review,
+        seconds: Math.round((performance.now() - batchStart) / 100) / 10 }));
+    assert.equal(generation.status, 1, generation.stderr);
+    assert.equal(summary.failed, 0);
+    const issueCounts = [];
+    let resultUploads = 0;
+    for (const result of summary.results) {
+        const feature = path.parse(result.page).name;
+        const log = fs.readFileSync(path.join(result.directory, 'pipeline.log'), 'utf8');
+        assert.match(log, /S1: \d+ 項目、ERROR 0 件/);
+        assert.match(log, /検証結果: ERROR 0 件/);
+        assert.match(log, /verify_docx_layout\.py/);
+        const docx = generatedFile(output, feature, 'output', '詳細設計書_' + feature + '.docx');
+        assert.ok(fs.statSync(docx).size > 0, feature);
+        const mergedDocument = json(generatedFile(output, feature, 'intermediate', feature + '.json'));
+        issueCounts.push(mergedDocument.maui_review.pending.length);
+        resultUploads += mergedDocument.backend_processes.filter(row => row.file_exchange.upload_only).length;
+    }
+    console.log('設計書の未確定項目: ' + issueCounts.reduce((sum, count) => sum + count, 0) + ' 件');
+    console.log('結果ファイルの送信: ' + resultUploads + ' 件');
+    assert.equal(resultUploads, 6);
+    const feature = 'InquiryShelfPage';
+    const outputForPage = path.join(temp, 'single');
+    const command = path.join(scripts, 'generate_design.js');
+    const generated = (dir, relative) => path.join(dir, feature, relative);
+    const inter = 'intermediate/' + feature + '.json';
+    const docx = 'output/詳細設計書_' + feature + '.docx';
+    const probe = ['--page', page];
+    run(process.execPath, [command, ...probe, '--output', outputForPage], 1);
+    assert.deepEqual(json(generated(output, inter)), json(generated(outputForPage, inter)));
+    const batchXml = xmlPart(generated(output, docx));
+    assert.equal(batchXml, xmlPart(generated(outputForPage, docx)));
+    assert.match(batchXml, /商品情報・棚情報/);
+    assert.match(batchXml, /初期表示後の画面項目/);
+    assert.match(batchXml, /未確定の点/);
+    assert.doesNotMatch(batchXml, /SearchCommand|Current\.Tanaban1/);
+    const prepXml = xmlPart(generatedFile(output, 'InquiryPrepPage', 'output', '詳細設計書_InquiryPrepPage.docx'));
+    assert.match(prepXml, /要求ファイルの書込み・送信/);
+    assert.match(prepXml, /応答ファイルの取得/);
+
+    const fixed = fs.readFileSync(generated(output, inter));
+    run(process.execPath, [command, ...probe, '--output', output], 2);
+    assert.deepEqual(fs.readFileSync(generated(output, inter)), fixed);
+    const questionFile = 'intermediate/unresolved.json';
+    const questions = json(generated(output, questionFile));
+    const question = questions.questions.find(entry => /^IT\d+\.item_name$/.test(entry.field));
+    assert.ok(question);
+    const answers = path.join(temp, 'answers.json');
+    const answer = '確認済み商品項目';
+    fs.writeFileSync(answers, JSON.stringify({ input_hash: questions.input_hash, answers: { [question.id]: answer } }));
+    const resumed = path.join(temp, 'resumed');
+    run(process.execPath, [command, ...probe, '--output', resumed, '--answers', answers], 1);
+    const confirmed = json(generated(resumed, inter));
+    assert.ok(confirmed.screen_layout.items.some(item => item.item_name === answer));
+    assert.equal(confirmed.maui_review.pending.length, questions.questions.length - 1);
+    assert.equal(json(generated(resumed, questionFile)).questions.some(entry => entry.id === question.id), false);
+    assert.match(xmlPart(generated(resumed, docx)), /確認済み商品項目/);
+    fs.writeFileSync(answers, JSON.stringify({ input_hash: questions.input_hash, answers: { screen_name: '上書き' } }));
+    run(process.execPath, [command, ...probe, '--output', path.join(temp, 'forged'), '--answers', answers], 2);
+    fs.writeFileSync(answers, JSON.stringify({ input_hash: 'stale', answers: { [question.id]: answer } }));
+    run(process.execPath, [command, ...probe, '--output', path.join(temp, 'stale'), '--answers', answers], 2);
+
+    const invalidS1 = path.join(temp, 'invalid-s1.json');
+    confirmed.initialization.items[0].initial_value = '改変値';
+    fs.writeFileSync(invalidS1, JSON.stringify(confirmed));
+    run('python3', [path.join(scripts, 'verify_maui_design.py'), invalidS1, page], 1);
+
+    const pythonEnv = { ...process.env, PYTHONDONTWRITEBYTECODE: '1' };
+    run('python3', [path.join(scripts, 'extract_react_draft.py'), '--selftest'], 0, pythonEnv);
+    run('python3', [path.join(scripts, 'verify_intermediate.py'), '--selftest'], 0, pythonEnv);
+    run('python3', [path.join(scripts, 'merge_partials.py'), '--selftest'], 0, pythonEnv);
+
+    // Compare the shared renderer for a non-MAUI intermediate input against the checkout baseline.
+    const baseline = path.join(temp, 'baseline');
+    const baselineScripts = path.join(baseline, 'target/scripts');
+    fs.mkdirSync(baselineScripts, { recursive: true });
+    fs.copyFileSync(path.join(root, 'id_scheme.json'), path.join(baseline, 'id_scheme.json'));
+    const oldRenderer = path.join(baselineScripts, 'generate_docx.js');
+    fs.writeFileSync(oldRenderer, run('git', ['show', 'HEAD:target/scripts/generate_docx.js'], 0).stdout);
+    const reactInput = path.join(temp, 'ReactExample.json');
+    fs.writeFileSync(reactInput, JSON.stringify({
+        meta: { feature_name: 'ReactExample', frontend_files: [{ name: 'Screen.tsx', description: '画面定義' }] },
+        screen_layout: {
+            areas: [{ area_no: 'AR1', area_name: '商品一覧', screen_no: '1' }],
+            items: [{ no: 'IT1', item_name: '商品名', item_type: 'Label', screen_no: '1', area_ref: 'AR1' }],
+        },
+        events: [{ no: 'EV1', trigger: '商品一覧画面を表示する。', action: '表示' }],
+        front_processes: [{ process_id: 'FR1', name: '初期表示', area: '商品一覧', overview: '一覧を表示する' }],
+    }));
+    const npmRoot = run('npm', ['root', '-g'], 0).stdout.trim();
+    const reactEnv = { ...process.env, INPUT_JSON: reactInput,
+        NODE_PATH: [process.env.NODE_PATH, npmRoot].filter(Boolean).join(path.delimiter) };
+    const oldDoc = path.join(temp, 'react-old.docx');
+    const newDoc = path.join(temp, 'react-new.docx');
+    run(process.execPath, [oldRenderer], 0, { ...reactEnv, DOCX_OUTPUT_PATH: oldDoc });
+    run(process.execPath, [path.join(scripts, 'generate_docx.js')], 0, { ...reactEnv, DOCX_OUTPUT_PATH: newDoc });
+    assert.equal(xmlPart(newDoc), xmlPart(oldDoc));
+    console.log('MAUI DOCX 文書 XML 再現性、回答の取込みと拒否、S1、React 既存レンダリング比較: OK');
+} finally {
+    fs.rmSync(temp, { recursive: true, force: true });
+}

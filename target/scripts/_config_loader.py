@@ -32,7 +32,7 @@ from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent.parent
-INTERMEDIATE_DIR = SKILL_DIR / "target" / "intermediate"
+INTERMEDIATE_DIR = Path(os.environ.get("DESIGN_DOC_INTERMEDIATE_DIR") or SKILL_DIR / "target" / "intermediate").resolve()
 
 # 2026-10-05 汎用化: 既定の機能名（モジュール定数）は廃止した。
 # 意味合い: 特定画面の名前を既定値に持つと、指定漏れのまま別画面の設定で処理が進んでしまう。
