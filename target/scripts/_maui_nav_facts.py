@@ -67,13 +67,13 @@ def transitions(page, source_files, project, review):
                     evidence = {"src": ref(file, number), "code": [t.strip() for t in lines[max(0, number - 12):number]]}
                     condition = review.decide(f"NAV.{file.stem}.{number}.condition", "この画面遷移が起きる条件", evidence)
                     if incoming:
-                        previous.append({"direction": "前の画面", "screen": named(_page_of(file)),
+                        previous.append({"direction": "前画面", "screen": named(_page_of(file)),
                                          "condition": condition, "src": evidence["src"]})
                     elif route and route in table:
-                        following.append({"direction": "次の画面", "screen": named(table[route]),
+                        following.append({"direction": "次画面", "screen": named(table[route]),
                                           "condition": condition, "src": evidence["src"]})
                     elif back:
-                        following.append({"direction": "戻り先", "screen": "前の画面",
+                        following.append({"direction": "戻り先", "screen": "前画面",
                                           "condition": condition, "src": evidence["src"]})
     names = "・".join(dict.fromkeys(row["screen"] for row in previous))
     for row in following:
@@ -105,7 +105,7 @@ def carried_items(page, source_files, review):
             continue
         label = review.decide(f"NAV.item.{owner}.{name}", "画面間で引き継ぐ項目の日本語名",
                               {"src": ref(file, number), "declaration": [t.strip() for t in lines[max(0, number - 6):number]]})
-        use = "受け取って更新する" if len(state) == 2 else "この画面で設定して渡す" if "write" in state else "受け取って使う"
+        use = "受領・更新" if len(state) == 2 else "当画面設定・引き渡し" if "write" in state else "受領・利用"
         rows.append({"name": label, "use": use, "src": ref(file, number)})
     return rows
 

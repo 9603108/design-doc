@@ -48,15 +48,15 @@ class Errors:
             if len(hits) == 1:
                 body += "\n" + "\n".join(method_lines(*hits[0]))
         if not CLEARS.search(body):
-            return "残る", "できる"
+            return "保持", "可"
         if re.search(r'GoToAsync\s*\(\s*"\.\."', body):
-            return "残らない(前の画面へ戻る)", "前の画面からやり直せる"
+            return "消去(前画面復帰)", "前画面から再実行可"
         evidence = {"code": " ".join(t.strip() for t in body.splitlines() if t.strip())[:600]}
         return (self.review.decide("EX.input." + str(len(body)), "失敗の後に入力した値がどうなるか", {**evidence, "src": ref(path, line)}),
                 self.review.decide("EX.retry." + str(len(body)), "失敗の後に同じ操作をやり直せるか", {**evidence, "src": ref(path, line)}))
 
     def _add(self, situation, messages, after, src):
-        text = " / ".join(f"「{m}」" for m in messages) or "表示しない"
+        text = " / ".join(f"「{m}」" for m in messages) or "表示なし"
         for row in self.table:
             if (row["situation"], row["message"], row["input_kept"], row["retry"]) == (situation, text, *after):
                 row["src"] += [s for s in src if s not in row["src"]]
@@ -73,21 +73,21 @@ class Errors:
         if "PdaFtp" in head:
             known = self._messages()
             login = [known.get("LoginFailed"), known.get("UploadFailed")]
-            self._add("サーバーに接続・ログインできない", [m for m in login if m], after, src)
-            self._add("要求や結果の送信に失敗", [known["UploadFailed"]] if "UploadFailed" in known else [], after, src)
-            self._add("送信の時間切れ", [known["UploadTimedOut"]] if "UploadTimedOut" in known else [], after, src)
+            self._add("サーバー接続・ログイン不可", [m for m in login if m], after, src)
+            self._add("要求・結果送信失敗", [known["UploadFailed"]] if "UploadFailed" in known else [], after, src)
+            self._add("送信タイムアウト", [known["UploadTimedOut"]] if "UploadTimedOut" in known else [], after, src)
             if downloads:
-                self._add("受信の時間切れ", [known["DownloadTimedOut"]] if "DownloadTimedOut" in known else [], after, src)
+                self._add("受信タイムアウト", [known["DownloadTimedOut"]] if "DownloadTimedOut" in known else [], after, src)
                 received = re.search(r'DownloadAsync\b[\s\S]*?\$"([^"{]+?)[::]?\s*\{', self._read("FluentFtpTransport.cs"))
                 if received:
-                    self._add("受信の途中で失敗", [received[1] + "(ファイルの場所が続く)"], after, src)
-            return "通信に失敗した場合は、失敗の内容に応じた文面を表示する(異常時の動きを参照)"
+                    self._add("受信中失敗", [received[1] + "(後続: ファイルパス)"], after, src)
+            return "通信失敗時: 失敗内容別文面表示(異常時動作参照)"
         if "OperationCanceled" in head:
-            self._add("通信中に「.」キーで中止", messages, after, src)
-            return "通信を中止した場合は、" + (f"「{one_line(messages[0])}」を表示する" if messages else "文面を出さずに操作前の状態へ戻す")
-        situation = "端末内のファイルの保存に失敗" if re.search(r"IOException|UnauthorizedAccess", head) else "その他の失敗"
+            self._add("通信中「.」キー中止", messages, after, src)
+            return "通信中止時: " + (f"「{one_line(messages[0])}」表示" if messages else "文面表示なし、操作前状態復帰")
+        situation = "端末内ファイル保存失敗" if re.search(r"IOException|UnauthorizedAccess", head) else "その他失敗"
         self._add(situation, [one_line(m) for m in messages], after, src)
-        return f"{situation}した場合は、" + (f"「{one_line(messages[0])}」を表示する" if messages else "文面を出さずに終える")
+        return f"{situation}時: " + (f"「{one_line(messages[0])}」表示" if messages else "文面表示なしで終了")
 
     def notes(self, items):
         """送信前の書き換えがある流れの、失敗時の注意の手順。"""
@@ -105,12 +105,12 @@ class Errors:
             if item["type"] != "alert" or not re.search(r"存在しません|該当|ありません", item["text"]):
                 continue
             tail = items[index + 1:index + 3]
-            back = any(t["type"] == "goto" and "戻る" in t["text"] for t in tail)
+            back = any(t["type"] == "goto" and "前画面復帰" in t["text"] for t in tail)
             if back:
-                after = ("残らない(前の画面へ戻る)", "前の画面からやり直せる")
+                after = ("消去(前画面復帰)", "前画面から再実行可")
             else:
                 evidence = {"src": item["src"], "after": [t.get("fact", {}).get("statement", t.get("text", "")) for t in tail]}
                 key = f"EX.nodata.{item['src'][0]['line_start']}"
                 after = (self.review.decide(key + ".input", "該当なしの後に入力した値がどうなるか", evidence),
                          self.review.decide(key + ".retry", "該当なしの後に同じ操作をやり直せるか", evidence))
-            self._add("該当するデータが無い", [item["text"].removeprefix("「").removesuffix("」を表示する")], after, item["src"])
+            self._add("該当データなし", [item["text"].removeprefix("「").removesuffix("」表示")], after, item["src"])

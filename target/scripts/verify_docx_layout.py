@@ -130,6 +130,7 @@ def check_empty_template_parts(parts):
 
 
 INIT_HEADING = "▸ 初期表示後の画面項目"  # generate_docx.js buildInitItemsBlocks と同じ文言
+MAUI_INIT_HEADING = "▸ 初期表示後画面項目"  # 同上(MAUI の体言止め版)
 DOCX_PREFIX = "詳細設計書_"
 
 
@@ -152,7 +153,7 @@ def check_initial_items_table(root, items):
     # WHY: 初期処理の直後の表は生成漏れがあっても docx 上は気づけないため、件数との突き合わせで止める
     if not items:
         return []
-    if any(t.text and INIT_HEADING in t.text for t in root.iter(w("t"))):
+    if any(t.text and (INIT_HEADING in t.text or MAUI_INIT_HEADING in t.text) for t in root.iter(w("t"))):
         return []
     return [("ERROR", f"initialization.items が {len(items)} 件あるのに「{INIT_HEADING}」の表が docx に無い")]
 
@@ -189,6 +190,7 @@ def selftest():
 
     one = [{"no": 1}]
     assert check_initial_items_table(doc(INIT_HEADING), one) == []
+    assert check_initial_items_table(doc(MAUI_INIT_HEADING), one) == []
     errs = check_initial_items_table(doc("FR 本文"), one)
     assert len(errs) == 1 and errs[0][0] == "ERROR"
     assert check_initial_items_table(doc("FR 本文"), []) == []

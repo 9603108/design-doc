@@ -452,14 +452,16 @@ function h2(text, opts = {}) {
   // A5（2026-07-18）: 見出しテキストの TextRun はテキストのみ、書式は styles.paragraphStyles の
   //          Heading2 定義に一元化。break 用の TextRun は空行の高さ調整のため本文サイズを維持する。
   currentIndent = 0;
+  // MAUI は 2章以降の大項目と付録の前で改ページする。改ページする見出しには空行を入れない(ページ先頭に空行が出るため)
+  const newPage = MAUI && /^([2-9]\.|付録|未確定の点)/.test(text);
   return new Paragraph({
     heading: HeadingLevel.HEADING_2,
     children: [
-      new TextRun({ break: 1, font: FONT_BODY, size: SIZE_BODY }),
+      ...(newPage ? [] : [new TextRun({ break: 1, font: FONT_BODY, size: SIZE_BODY })]),
       new TextRun({ text })
     ],
-    spacing: { before: 720, after: 180 },
-    pageBreakBefore: false,
+    spacing: { before: newPage ? 0 : 720, after: 180 },
+    pageBreakBefore: newPage,
     indent: { left: 0 },
     ...opts
   });
@@ -1264,7 +1266,7 @@ function sectionDocInfo(meta) {
   // §1.1 フロントエンド構成ファイル（v49 で §1.2 から繰上げ）
   const frontendFiles = meta.frontend_files || [];
   if (frontendFiles.length > 0) {
-    blocks.push(h3('1.1 フロントエンド構成ファイル'));
+    blocks.push(h3(MAUI ? '1.1 画面構成ファイル' : '1.1 フロントエンド構成ファイル'));
     // WHY: HTML からの抽出の文は source_html がある画面だけに出す(TSX 等の画面に HTML の文を出さない)
     blocks.push(...lead(meta.source_html
       ? '当画面を構成するフロントエンドファイル（HTML本体・CSS・JavaScript・外部CDN）の一覧です。HTML 内の <link rel="stylesheet"> および <script src="..."> から自動抽出されています。'
@@ -1285,8 +1287,8 @@ function sectionDocInfo(meta) {
   // §1.2 バックエンド構成ファイル（v49 で §1.3 から繰上げ）
   const backendFiles = meta.backend_files || [];
   if (backendFiles.length > 0) {
-    blocks.push(h3('1.2 バックエンド構成ファイル'));
-    blocks.push(p('当画面が呼び出すバックエンドAPIを構成するファイル（バックエンド本体・共通モジュール）の一覧です。'));
+    blocks.push(h3(MAUI ? '1.2 通信・共通処理構成ファイル' : '1.2 バックエンド構成ファイル'));
+    blocks.push(...lead('当画面が呼び出すバックエンドAPIを構成するファイル（バックエンド本体・共通モジュール）の一覧です。'));
     // backend_files が v20 以前の string[] でも動作するよう両対応
     const backRows = backendFiles.map(f => {
       if (typeof f === 'string') return ['—', f, ''];
@@ -1304,11 +1306,14 @@ function sectionDocInfo(meta) {
   //           16_docx出力ハンドオフ.md「1 表につき意味色は 3 色まで」の規定に対応した凡例表。
   // MAUI は出した小節の数で番号を振る(1.2 が無い画面で 1.1 の次が 1.3 にならないように)
   const colorNo = meta.source_kind === 'maui' ? 1 + [frontendFiles, backendFiles].filter(list => list.length > 0).length : 3;
-  blocks.push(h3(`1.${colorNo} 本書の色の読み方`));
+  blocks.push(h3(`1.${colorNo} ${MAUI ? '色凡例' : '本書の色の読み方'}`));
   blocks.push(...lead('本書内の表で使用する背景色の意味は次のとおりです。色の意味は本書全体で統一しています。'));
   blocks.push(buildTable(
     ['色', '意味'],
-    [
+    MAUI ? [
+      ['（背景色）', 'エラー・異常系メッセージ／処理'],
+      ['（背景色）', '警告・注意メッセージ／処理']
+    ] : [
       ['（この行の背景色）', 'エラー・異常系のメッセージ／処理'],
       ['（この行の背景色）', '警告・注意が必要なメッセージ／処理']
     ],
@@ -1837,7 +1842,7 @@ function sectionTriggerGroups(data) {
     const kindGroups = groups.filter(g => g.kind === ko.kind);
     if (kindGroups.length === 0) continue;
     blocks.push(h3(`${ko.subNo} ${ko.label}`));
-    blocks.push(p(ko.desc));
+    blocks.push(...lead(ko.desc));
 
     if (ko.kind === 'screen_operation') {
       // v32: 画面操作トリガーはエリア別 H4 分割（旧版は category='サンプル画面' で1表40件だった）
@@ -1867,7 +1872,7 @@ function sectionTriggerGroups(data) {
         const rows = triggers.map(t => {
           const loc = t.location || [];
           const detail = loc.length > 2 ? formatLocationHierarchy(loc.slice(2))
-            : MAUI && /「\.」キー|端末の戻る/.test(t.action || '') ? '画面全体' : '';
+            : MAUI && /「\.」キー|端末戻る/.test(t.action || '') ? '画面全体' : '';
           return [
             String(t.trigger_no || ''),
             detail,
@@ -2056,7 +2061,7 @@ function sectionFrontProcesses(frontProcesses, opts = {}) {
   // WHY: 初期表示後の画面項目表は、画面表示時の FR の直後に1度だけ出す(節の末尾へのフォールバックあり)
   let initTableDone = false;
   const blocks = [
-    h3(`${prefix} フロント処理`),
+    h3(`${prefix} ${MAUI ? '画面処理' : 'フロント処理'}`),
     // v50.5: 旧形式 F001〜 / B00X ハードコードを排除、id_scheme.json prefix 経由で動的化。
     //         意味合い: id_scheme.json で prefix を変更したら docx 説明文も自動追従する単一拘束点設計
     // v51 憲法: 章構成 §4 トリガー / §5 処理詳細 / §5.2 バック処理
@@ -2137,7 +2142,7 @@ function sectionFrontProcesses(frontProcesses, opts = {}) {
             const sub = respMapSubNoByStep.get(s) || '?';
             // v50 Phase 2: 新名 backend_ref 優先、旧名 backend_id フォールバック
             const bid = s.response_mapping.backend_ref || s.response_mapping.backend_id || '';
-            respMapText = `[${bid}] のレスポンスを画面項目にマッピング`;
+            respMapText = MAUI ? `[${bid}] 応答画面項目反映` : `[${bid}] のレスポンスを画面項目にマッピング`;
             extra = `→ ${respMapText} (§${prefix}.${areaIdx}.${procIdx}.${sub} 参照)`;
           } else if (s.kind === 'logging_call' && (s.logging_ref || s.call_id)) {
             // v50 Phase 2: 新名 s.logging_ref 優先、旧名 s.call_id フォールバック
@@ -2193,7 +2198,7 @@ function sectionFrontProcesses(frontProcesses, opts = {}) {
           const mappings = rm.mappings || [];
           blocks.push(h6(`${prefix}.${areaIdx}.${procIdx}.${sub} [${bid}] レスポンス → 画面項目マッピング`));
           blocks.push(p(rm.transport === 'FTP'
-            ? `[${bid}] の応答ファイルから画面に反映する列を示します。`
+            ? `[${bid}] 応答ファイル画面反映列`
             : `[${bid}] が返した JSON レスポンス（→ §5.2 該当バック処理の出力表を参照）の各キーを画面項目にどう載せるか。フロント側の変換のみ記載（書式整形・抽出・配列展開等）。バック側の変換は §5.2 該当 [BE#] 出力表「変換」列を参照。`));
           if (mappings.length === 0) {
             blocks.push(p('（マッピング未定義）'));
@@ -2261,7 +2266,7 @@ function buildInitItemsBlocks(init, areas) {
   ]);
   return [
     new Paragraph({
-      children: [new TextRun({ text: '▸ 初期表示後の画面項目', font: FONT_BODY, size: SIZE_BODY, bold: true })],
+      children: [new TextRun({ text: MAUI ? '▸ 初期表示後画面項目' : '▸ 初期表示後の画面項目', font: FONT_BODY, size: SIZE_BODY, bold: true })],
       spacing: { before: 80, after: 40 }
     }),
     buildTable(
@@ -2291,7 +2296,7 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
   const { prefix = '5.2' } = opts;
   if (!backendProcesses || backendProcesses.length === 0) return [];
   const blocks = [
-    h3(`${prefix} バックエンド処理`),
+    h3(`${prefix} ${MAUI ? 'サーバー連携処理' : 'バックエンド処理'}`),
     // v50.5: 旧形式 B001〜 ハードコードを id_scheme.json prefix 経由で動的化
     ...lead(`フロント処理（§5.1）から呼ばれるバック側の処理本体です。各処理は ${getCategoryPrefix('backend_process', 'BE')}1〜の連番 ID で識別され、業務機能カテゴリ（エリア）でグルーピングしています。1 API エンドポイント (method + path + action) = 1 バック処理 の原則で対応します。`),
     // A2（2026-07-18）: h4/h5 は目次(TOC)範囲外のため、カテゴリ内の全処理を俯瞰する一覧表を追加。
@@ -2327,7 +2332,7 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
 
     // 呼出元フロント処理（called_by_front）
     if (bp.called_by_front && bp.called_by_front.length > 0) {
-      blocks.push(p(`呼出元フロント処理: ${bp.called_by_front.join(', ')}（§5.1 参照）`));
+      blocks.push(p(`呼出元${MAUI ? '画面' : 'フロント'}処理: ${bp.called_by_front.join(', ')}（§5.1 参照）`));
     }
 
     // エンドポイント
@@ -2335,16 +2340,16 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
     if (ep.method === 'FTP' && bp.file_exchange) {
       const exchange = bp.file_exchange;
       const rows = exchange.upload_only
-        ? [['結果ファイルの書込み・送信', exchange.request || '未確定']]
-        : [['要求ファイルの書込み・送信', exchange.request || '未確定'],
-          ['応答ファイルの取得', exchange.response || '未確定']];
-      blocks.push(buildTable(['連携手順', 'ファイル名の形式'], rows, [7, 9]));
+        ? [[MAUI ? '結果ファイル書込み・送信' : '結果ファイルの書込み・送信', exchange.request || '未確定']]
+        : [[MAUI ? '要求ファイル書込み・送信' : '要求ファイルの書込み・送信', exchange.request || '未確定'],
+          [MAUI ? '応答ファイル取得' : '応答ファイルの取得', exchange.response || '未確定']];
+      blocks.push(buildTable(['連携手順', MAUI ? 'ファイル名形式' : 'ファイル名の形式'], rows, [7, 9]));
       if (ep.path) blocks.push(p(`送信先: ${ep.path}`));
       if (exchange.src && exchange.src.length) blocks.push(p(mauiSourceNote(exchange.src)));
       const request = (bp.request_spec || {}).params || [];
       const response = (bp.response_spec || {}).items || [];
       if (request.length) {
-        blocks.push(buildTable(['要求項目', 'ファイル内の位置'],
+        blocks.push(buildTable(['要求項目', MAUI ? 'ファイル内位置' : 'ファイル内の位置'],
           request.map(item => [item.name, item.description]), [8, 8]));
       }
       if (response.length) {
@@ -3168,7 +3173,7 @@ function sectionValidations(validations, opts = {}) {
     buildTable(
       // v50.5 phase 2.5.1: 列名を業務担当者語彙の平易な日本語に変更
       // 旧「適用タイミング・拒否時挙動」→ 新「適用条件と違反時の挙動」（レビュー指摘）
-      [getIdHeaderLabel('validation', 'self'), '対象項目', 'ルール', '適用条件と違反時の挙動', 'メッセージID'],
+      [getIdHeaderLabel('validation', 'self'), '対象項目', 'ルール', MAUI ? '適用条件・違反時挙動' : '適用条件と違反時の挙動', 'メッセージID'],
       rows,
       colRatios
     )
@@ -3232,7 +3237,7 @@ function sectionMessages(messages, opts = {}) {
       heading,
       buildTableCaption(prefix, 'メッセージ一覧').paragraph,
       buildTable(
-        ['メッセージID', '種別', '本文', '発行元の操作'],
+        ['メッセージID', '種別', '本文', '発行元操作'],
         messages.map(m => [String(m.message_id || ''), m.confirm ? '確認' : kinds[m.severity] || '',
           m.message || '', (m.issued_by || []).join('\n') || '—']),
         [3, 2, 8, 5],
@@ -3274,8 +3279,8 @@ function buildIdIndexRows(data) {
   };
   // 注意（A2, 2026-07-18）: validations[] / messages[] は個別見出しを持たず表1本で完結するため、
   // collectAllProcessIds() と同じ理由で索引の対象外（章内の表がそのまま一覧になっている）。
-  pushAll(data.front_processes, 'process_id', 'name', 'フロント処理');
-  pushAll(data.backend_processes, 'process_id', 'name', 'バックエンド処理');
+  pushAll(data.front_processes, 'process_id', 'name', MAUI ? '画面処理' : 'フロント処理');
+  pushAll(data.backend_processes, 'process_id', 'name', MAUI ? 'サーバー連携処理' : 'バックエンド処理');
   pushAll(data.calculations, 'no', 'name', '計算式');
   pushAll(data.common_logic, 'no', 'name', '共通ビジネスロジック');
   pushAll(data.common_logging_processes, 'process_id', 'name', '観測点ログ処理');
@@ -3292,7 +3297,7 @@ function sectionIdIndex(data) {
   if (rows.length === 0) return [];
   return [
     h2('付録A. ID索引'),
-    p('本書で使用する全 ID の一覧です。ID 列はクリックすると該当箇所へジャンプします。'),
+    ...lead('本書で使用する全 ID の一覧です。ID 列はクリックすると該当箇所へジャンプします。'),
     buildTable(['ID', '種別', '業務名称'], rows, [2, 3, 10])
   ];
 }
@@ -3328,7 +3333,7 @@ function sectionCalculations(calculations, opts = {}) {
   // 意味合い: レビュー指摘「§6.4 計算式の参照元不明」への対応。§6.1/§6.2 で参照される計算式カタログである旨を明示。
   const blocks = [
     topHeading,
-    p('§5.1 フロント処理 / §5.2 バック処理 の各処理仕様表内で「合計金額を計算」「税額を計算」等として参照される、業務計算式の個別仕様カタログです。各計算式の【入力】【出力】【備考】に「業務的にどの場面・どの処理で使われるか」を記述しています。'),
+    ...lead('§5.1 フロント処理 / §5.2 バック処理 の各処理仕様表内で「合計金額を計算」「税額を計算」等として参照される、業務計算式の個別仕様カタログです。各計算式の【入力】【出力】【備考】に「業務的にどの場面・どの処理で使われるか」を記述しています。'),
     // A2（2026-07-18）: h3/h4 は目次(TOC)範囲外のため、カテゴリ内の全計算式を俯瞰する一覧表を追加。
     ...buildProcessIndexTable(calculations, 'no', 'name', 'formula')
   ];
@@ -4406,7 +4411,8 @@ function main() {
   // ユーザーは目次を右クリック → 「フィールドを更新」または F9 で正しいページ番号に更新する）
   children.push(new Paragraph({
     children: [new TextRun({
-      text: '※ Word で開いた後、目次を右クリック → 「フィールドを更新」（または F9 キー）を実行してページ番号を反映してください。',
+      text: MAUI ? '※ ページ番号更新: Word 目次右クリック →「フィールドを更新」（または F9 キー）'
+        : '※ Word で開いた後、目次を右クリック → 「フィールドを更新」（または F9 キー）を実行してページ番号を反映してください。',
       font: FONT_BODY, size: 18, italics: true, color: '666666'
     })],
     spacing: { before: 0, after: 120 }

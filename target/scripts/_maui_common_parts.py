@@ -11,7 +11,7 @@ from extract_maui_draft import page_sources, service_files
 from _maui_nav_facts import screen_name
 
 SHARED_BY = 3
-NOTE = "共通の部品は別冊「共通部品一覧.docx」を参照してください。"
+NOTE = "共通部品: 別冊「共通部品一覧.docx」参照"
 
 
 def usage(views):
@@ -36,14 +36,14 @@ def catalog(views, project):
         if len(pages) < SHARED_BY:
             continue
         for page in pages:
-            names.setdefault(page, screen_name(page, project) or "名称未定の画面")
+            names.setdefault(page, screen_name(page, project) or "名称未定画面")
         path = Path(file)
         rows.append({"file": path.name,
                      "path": path.relative_to(root).as_posix() if path.is_relative_to(root) else path.name,
                      "role": descriptions.get(path.name, "未確定"),
                      "screens": list(dict.fromkeys(names[page] for page in pages)),
                      "screen_count": len(pages)})
-    unnamed = sorted({page.stem for page, name in names.items() if name == "名称未定の画面"})
+    unnamed = sorted({page.stem for page, name in names.items() if name == "名称未定画面"})
     return {"rows": sorted(rows, key=lambda r: r["path"]), "unnamed_pages": unnamed}
 
 

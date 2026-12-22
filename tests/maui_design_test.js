@@ -95,11 +95,11 @@ try {
         resultUploads += uploads.length;
         // 結果ファイルの送信は応答ファイルが無い。応答なしを明記し(警告にしない)、先頭行の種類コードと明細行の項目を要求項目に載せる
         for (const row of uploads) {
-            assert.equal(row.response_spec.none_reason, '応答なし(送信のみ)', feature);
-            assert.equal(row.request_spec.params[0].name, '業務の種類コード', feature);
+            assert.equal(row.response_spec.none_reason, '応答なし(送信専用)', feature);
+            assert.equal(row.request_spec.params[0].name, '業務種類コード', feature);
             assert.ok(row.request_spec.params.length >= 5, feature);
-            assert.doesNotMatch(log, /\[WARN\] backend_processes\[BE\d+\] 結果ファイルの送信/, feature);
-            assert.match(xmlPart(docx), /応答: 応答なし\(送信のみ\)/, feature);
+            assert.doesNotMatch(log, /\[WARN\] backend_processes\[BE\d+\] 結果ファイル送信/, feature);
+            assert.match(xmlPart(docx), /応答: 応答なし\(送信専用\)/, feature);
         }
         // 3.1 の配置図: 欄の中の薄い文字が、同じエリアのラベルと同じ名前にならない(二重に出ない)
         const mock = json(generatedFile(output, feature, 'intermediate', feature + '_screen_config.json')).diagrams.screen_structure.spec;
@@ -123,7 +123,7 @@ try {
     const prep = json(generatedFile(output, 'TransferOutPrepPage', 'intermediate', 'TransferOutPrepPage.json'));
     const viewRow = prep.meta.frontend_files.find(row => row.path === 'Views/TransferOutPrepPage.xaml');
     assert.equal(viewRow.kind, 'xaml');
-    assert.match(viewRow.description, /画面の配置の定義/);
+    assert.match(viewRow.description, /画面配置定義/);
     const dropDowns = prep.screen_layout.items.filter(item => item.element.endsWith('DropDown'));
     assert.deepEqual(dropDowns.map(item => [item.item_name, item.item_type, item.data_type]),
         [['検品担当', 'ComboBox', 'string'], ['入庫倉庫', 'ComboBox', 'string']]);
@@ -134,31 +134,31 @@ try {
     assert.equal(prep.validations.filter(row => row.message_id).length, 6);
     assert.ok(prep.meta.generated_at);
     const prepBody = xmlPart(prepResult.docx);
-    assert.match(prepBody, /1\.2 本書の色の読み方/);
+    assert.match(prepBody, /1\.2 色凡例/);
     for (const term of ['発行 API', 'エラー code', 'TransferOutPrepPage画面']) {
         const at = prepBody.indexOf(term);
         assert.equal(at, -1, term + ': ' + prepBody.slice(Math.max(0, at - 600), at + 50).replace(/<[^>]+>/g, ' '));
     }
     assert.match(xmlPart(prepResult.docx, 'word/footer1.xml'), /生成日時: \d{4}\/\d{2}\/\d{2}/);
     // 足した章と消した文言(設計書の構成の見直し)
-    for (const heading of ['画面の概要', '改訂履歴', '（未記入）', '7. 画面遷移と引き継ぎ', '8. 異常時の動き',
-        '共通の部品は別冊「共通部品一覧.docx」を参照してください。', 'F3 キー押下', '画面を離れる操作']) {
+    for (const heading of ['画面概要', '改訂履歴', '（未記入）', '7. 画面遷移・パラメーター', '8. 異常時動作',
+        '共通部品: 別冊「共通部品一覧.docx」参照', 'F3 キー押下', '画面離脱操作']) {
         assert.ok(prepBody.includes(heading), heading);
     }
-    for (const term of ['backend_call', '時の処理を実行する（', 'その他</w:t>', '上図は画面操作から', '当画面の論理エリアを定義します', 'DialogService.cs']) {
+    for (const term of ['backend_call', '時の処理を実行する（', 'その他</w:t>', '上図は画面操作から', '当画面の論理エリアを定義します', 'DialogService.cs', 'フロント', 'バックエンド', '引き継ぎ']) {
         assert.ok(!prepBody.includes(term), term);
     }
     assert.doesNotMatch(JSON.stringify(prep.screen_layout.areas), /項目\d+件/);
-    assert.ok(prep.maui_navigation.transitions.some(row => row.direction === '次の画面'));
-    assert.ok(prep.maui_errors.some(row => row.situation === '受信の時間切れ'));
+    assert.ok(prep.maui_navigation.transitions.some(row => row.direction === '次画面'));
+    assert.ok(prep.maui_errors.some(row => row.situation === '受信タイムアウト'));
     const list = json(generatedFile(output, 'TransferOutListPage', 'intermediate', 'TransferOutListPage.json'));
-    const send = list.front_processes.find(row => row.name === '送信の操作');
+    const send = list.front_processes.find(row => row.name === '送信操作');
     for (const phase of ['検査', '確認', '振り分け', '送信', '成功時', '失敗時']) {
         assert.ok(send.steps.some(step => step.description.startsWith('【' + phase + '】')), phase);
     }
     assert.ok(list.front_processes.find(row => row.name === '初期表示').steps.length > 5);
-    // 送信前にデータを書き換える流れは、失敗後を「残る・できる」と機械で決めない
-    const uploadFailure = list.maui_errors.find(row => row.situation === '要求や結果の送信に失敗');
+    // 送信前にデータを書き換える流れは、失敗後を「保持・可」と機械で決めない
+    const uploadFailure = list.maui_errors.find(row => row.situation === '要求・結果送信失敗');
     assert.deepEqual([uploadFailure.input_kept, uploadFailure.retry], ['未確定', '未確定']);
     assert.ok(send.steps.at(-1).description.startsWith('【失敗時】'));
     const listBody = xmlPart(summary.results.find(result => path.parse(result.page).name === 'TransferOutListPage').docx);
@@ -178,12 +178,12 @@ try {
     const batchXml = xmlPart(generated(output, docx));
     assert.equal(batchXml, xmlPart(generated(outputForPage, docx)));
     assert.match(batchXml, /商品情報・棚情報/);
-    assert.match(batchXml, /初期表示後の画面項目/);
+    assert.match(batchXml, /初期表示後画面項目/);
     assert.match(batchXml, /未確定の点/);
     assert.doesNotMatch(batchXml, /SearchCommand|Current\.Tanaban1/);
     const prepXml = xmlPart(summary.results.find(result => path.parse(result.page).name === 'InquiryPrepPage').docx);
-    assert.match(prepXml, /要求ファイルの書込み・送信/);
-    assert.match(prepXml, /応答ファイルの取得/);
+    assert.match(prepXml, /要求ファイル書込み・送信/);
+    assert.match(prepXml, /応答ファイル取得/);
 
     const fixed = fs.readFileSync(generated(output, inter));
     run(process.execPath, [command, ...probe, '--output', output], 2);

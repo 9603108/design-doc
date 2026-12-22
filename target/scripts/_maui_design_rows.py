@@ -46,7 +46,7 @@ def logic_rows(services, review, source_files, issuer, fronts):
             if effect == EFFECTS[1]:
                 for front in fronts:
                     if front["process_id"] in used_by:
-                        front.setdefault("notes", []).append({"kind": "補足", "text": f"この処理では「{name}」も行う。"})
+                        front.setdefault("notes", []).append({"kind": "補足", "text": f"併せて実行: 「{name}」"})
             continue
         # WHY: description は一覧の概要で 30 字以内の決まり。名称と同文にせず、処理の目的を尋ねる
         summary = review.decide(key + ".summary", "この共通処理の目的(30字以内。名称と同じ文にしない)", evidence, limit=30)
@@ -67,13 +67,11 @@ def fill_checks(fronts, details, validations):
                 continue
             prefix, message = check
             row = rows.get((step["src"][0]["file"], step["src"][0]["line_start"]), {})
-            shown = "「" + message.replace("\n", "") + "」を表示して止める"
+            shown = "「" + message.replace("\n", "") + "」表示・中止"
             if "未確定" in (row.get("field", "未確定"), row.get("rule", "未確定")):
-                step["description"] = f"{prefix}入力を検査し、誤りがあれば{shown}"
+                step["description"] = f"{prefix}入力検査(誤り時: {shown})"
             else:
-                # 用言で終わる条件(超える・しない)はそのまま、体言で終わる条件だけ「の」を足す
-                joint = "" if re.search(r"[るいた]$", row["rule"]) else "の"
-                step["description"] = f"{prefix}{row['field']}: {row['rule']}{joint}場合は{shown}"
+                step["description"] = f"{prefix}{row['field']}: {row['rule']} → {shown}"
         detail["details"] = [step["description"] for step in front["steps"]]
 
 
@@ -82,7 +80,7 @@ def add_exit_rows(operation, screen_name, layout, events, details, fronts, group
     front_id = f"FR{len(fronts) + 1}"
     area = next((i["area_ref"] for i in layout["items"] if i.get("element") == "AppActionBar"), layout["areas"][0]["area_no"])
     area_name = next(a["area_name"] for a in layout["areas"] if a["area_no"] == area)
-    overview = "確認してから前の画面へ戻る"
+    overview = "確認後、前画面復帰"
     group = next((g for g in groups if g["kind"] == "screen_operation"), None)
     if not group:
         group = {"kind": "screen_operation", "category": "画面操作", "triggers": []}
@@ -90,25 +88,25 @@ def add_exit_rows(operation, screen_name, layout, events, details, fronts, group
     called = []
     for number, key in enumerate(operation["keys"], 1):
         code, index = f"EX{number}", len(events) + 1
-        action = "「.」キー押下" if key == "「.」キー" else "端末の戻るボタン押下"
-        trigger = f"{screen_name}で{action}する。"
+        action = "「.」キー押下" if key == "「.」キー" else "端末戻るボタン押下"
+        trigger = f"{screen_name}: {action}"
         events.append({"event_code": code, "trigger": trigger, "action": action, "content": overview,
                        "classification": "クライアント", "location": [screen_name, area_name], "src": operation["src"]})
         group["triggers"].append({"trigger_no": f"TR{index}", "no": f"TR{index}", "event_ref": f"EV{index}",
                                   "area_ref": area, "location": [screen_name, area_name], "action": action,
                                   "trigger": trigger, "description": trigger, "front_refs": [front_id]})
         called.append({"group_kind": "screen_operation", "group_category": "画面操作", "trigger_no": f"TR{index}"})
-    texts = [("process", f"「{operation['message']}」を確認する(はい・いいえ。いいえが初期選択)"),
-             ("branch", "「はい」の場合は前の画面へ戻る" if operation["goes_back"] else "「はい」の場合は画面を閉じる"),
-             ("branch", "「いいえ」の場合は画面に残り、入力はそのままにする")]
+    texts = [("process", f"「{operation['message']}」確認(はい・いいえ。初期選択: いいえ)"),
+             ("branch", "「はい」: 前画面復帰" if operation["goes_back"] else "「はい」: 画面終了"),
+             ("branch", "「いいえ」: 画面残留・入力保持")]
     if operation["cancel"]:
-        texts.insert(0, ("branch", "通信の待ち画面の表示中は、確認を出さずに通信を中止する"))
+        texts.insert(0, ("branch", "通信待ち画面表示中: 確認なし通信中止"))
     steps = [{"step_no": f"ST{n}", "kind": kind, "description": text, "src": operation["src"]}
              for n, (kind, text) in enumerate(texts, 1)]
     # 2.1 の図に画面を離れる先を描く印(compose_maui_design.diagram_specs が取り出して消す)
     next(s for s in steps if s["description"].startswith("「はい」"))["_leave"] = (
-        "「はい」で\n前の画面へ戻る" if operation["goes_back"] else "「はい」で\n画面を閉じる")
-    fronts.append({"process_id": front_id, "name": "画面を離れる操作", "overview": overview, "area": area_name,
+        "「はい」:\n前画面復帰" if operation["goes_back"] else "「はい」:\n画面終了")
+    fronts.append({"process_id": front_id, "name": "画面離脱操作", "overview": overview, "area": area_name,
                    "called_by_triggers": called, "steps": steps, "src": operation["src"]})
     for number in range(1, len(operation["keys"]) + 1):
         details.append({"event_code": f"EX{number}", "details": [text for _, text in texts], "src": operation["src"]})

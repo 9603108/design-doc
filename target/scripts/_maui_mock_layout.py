@@ -17,8 +17,8 @@ from xml.parsers import expat
 from _maui_design_facts import HIDDEN_CONTEXTS, literal
 
 NO_NAME = "論理名未定"
-OVERLAY_TITLE = "通信中だけ画面に重なる表示"
-OVERLAY_OTHER_TITLE = "処理中だけ画面に重なる表示"
+OVERLAY_TITLE = "通信中重畳表示"
+OVERLAY_OTHER_TITLE = "処理中重畳表示"
 
 
 def display_width(text):
@@ -113,7 +113,7 @@ def _conv(node, key, ctx):
         slots = []
         for number in range(1, 5):
             raw = attrs.get(f"F{number}Text")
-            caption = "" if raw is None else (literal(raw) or "(実行時の値)")
+            caption = "" if raw is None else (literal(raw) or "(実行時値)")
             slots.append([f"F{number}", caption])
         return _leaf("keys", key, slots=slots)
     if kind in ("AppEntry", "Entry", "Editor", "SearchBar"):
@@ -300,7 +300,7 @@ def mock_layout(page, layout, area_of_key):
         key = key_of_area.get(area["area_no"])
         subtree = _prune(tree, key) if key else None
         areas.append({"id": area["area_no"], "name": area["area_name"],
-                      "tree": _strip(subtree) if subtree else {"k": "label", "text": "(画面に表示する部品なし)", "bound": True}})
+                      "tree": _strip(subtree) if subtree else {"k": "label", "text": "(表示部品なし)", "bound": True}})
     overlays = []
     for node in ctx["overlays"]:
         sub = {"names": {}, "overlays": []}

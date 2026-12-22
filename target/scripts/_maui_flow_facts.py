@@ -119,19 +119,19 @@ class Flow:
             if confirm and (message := constant_text(confirm[2], unit["path"], self.project)):
                 confirmed = confirm[1]
                 items.append({"type": "confirm", "kind": "process", "src": src,
-                              "text": f"「{one_line(message)}」を確認し、「いいえ」なら何もせず終了する"})
+                              "text": f"「{one_line(message)}」確認(「いいえ」: 処理終了)"})
                 continue
             if UPLOAD.search(statement):
                 items.append({"type": "upload", "src": src})
                 continue
             goto = GOTO.search(statement)
             if goto:
-                text = "前の画面へ戻る" if goto[1] else f"{self.screen_of_route(goto[2])}へ進む"
+                text = "前画面復帰" if goto[1] else f"遷移先: {self.screen_of_route(goto[2])}"
                 items.append({"type": "goto", "kind": "process", "text": text, "src": src})
                 continue
             alert = ALERT.search(statement)
             if alert and (message := constant_text(alert[1], unit["path"], self.project)):
-                items.append({"type": "alert", "kind": "process", "text": f"「{one_line(message)}」を表示する", "src": src})
+                items.append({"type": "alert", "kind": "process", "text": f"「{one_line(message)}」表示", "src": src})
                 continue
             forward = FORWARD.search(statement)
             called = forward or CALL.search(statement)

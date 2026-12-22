@@ -4,6 +4,8 @@ SKILL.md の MAUI の入口から生成し、画面別の `intermediate/unresolv
 
 回答ファイルは `{"input_hash":"未確定JSONのinput_hash","answers":{"questions[].id":"確認済みの回答"}}` の形式。選択肢がある欄はその語を使い、根拠上判断できない欄は省略する。前回の `accepted_answers.json` の値は次回の回答にも含める。元の XAML と設定で同じ単画面コマンドを実行し、`--answers /path/to/answers.json` と新しい `--output` を指定する。入力更新後は、生成し直した未確定 JSON に基づいて回答する。
 
+文体(回答・案件設定の説明を含む全文言): 文章を書かず体言止め・名詞連結にし、「てにをは」を極力入れない(条件と対象が分からなくなる省略はしない。画面のメッセージ文言とソース値の引用は原文のまま)。「フロント」「バックエンド」「引き継ぎ」は使わず、画面・サーバー連携・パラメーターと書く。
+
 機械が書く欄と、回答で埋める欄の分担(回答は後者だけ)。
 
 - 機械が書く: 画面項目の型(部品の種類・Keyboard=Numeric・Placeholder の日付書式)・サイズ(MaxLength)・フォーマット(Format・StringFormat)・例示値(入力欄の Placeholder か固定の Text)・備考(入力欄・見出し・読み取り専用・最大桁数・XAML の NextField が指す Enter キーの移動先)・イベント No(Command・ハンドラ・F キーと項目の突き合わせ)・4.1 の表・領域名の仮の語(一覧→明細エリア、入力欄→入力項目エリア、操作の部品だけ→操作エリア、それ以外→表示項目エリア)・題名の帯と操作キーの帯の領域名(ヘッダエリア・操作キーエリア)・操作キーの帯の項目名(操作キー帯)。根拠が無い欄は「-」
@@ -12,7 +14,7 @@ SKILL.md の MAUI の入口から生成し、画面別の `intermediate/unresolv
 - 機械が書く(MAUI の一括生成で追加): 共通の選択欄 `AppDropDown` は `Picker` と同じ選択欄(ComboBox)として 3.3・初期表示表に出す。画面名は XAML の `Title` が束縛のとき、ViewModel が `Title` に入れる固定の日本語文字列を読む(読めない画面だけ案件設定の `maui_approved_names`)。5.3 は最大桁数のほか、ViewModel と `*Rules` のエラーメッセージを出して止める箇所を抽出して `VL` の連番にし、メッセージ ID を結ぶ。6 は発行元の操作と日本語の種別(エラー・警告・情報・確認)。フッターに生成日時、1章の小節番号は出力順
 - 回答で埋める(追加): 5.3 の対象項目とルール(`VL.<ファイル名>.<行>.field` / `.rule`)、5.4 計算式と 5.5 共通ロジックの名称と内容(`CAL.<クラス>.<メソッド>.name` / `.content`、`CL.…`)。候補は画面が使う Services から機械で挙げる。未回答は「未確定」と出し、「該当なし」にしない。名称と項目は 60 字、ルールは 200 字、内容は 300 字以内の日本語
 - `--dir --all` で回答を使うときは、`--answers` に画面ごとの `<ページ名>.json` を置いたディレクトリを渡す(ファイルが無い画面は回答なし)
-- 機械が書く(構成の章): 送信のある処理の手順は呼び先をたどり【検査】【確認】【振り分け】【送信】【成功時】【失敗時】に分ける。画面を離れる操作、画面遷移と引き継ぎ、異常時の動きは、遷移の呼び出し・終了確認の文面・通信のエラー定数から作る
+- 機械が書く(構成の章): 送信のある処理の手順は呼び先をたどり【検査】【確認】【振り分け】【送信】【成功時】【失敗時】に分ける。画面を離れる操作、画面遷移・パラメーター、異常時の動作は、遷移の呼び出し・終了確認の文面・通信のエラー定数から作る
 - 回答で埋める(構成の章): 処理の目的(`FR{n}.overview`、30字以内)、画面の概要(`OV.*`)、遷移の条件と引き継ぐ項目の名称(`NAV.*`)、異常時の入力と再操作で機械が決められない欄(`EX.*`)、共通処理の扱い(`CL.….effect` は「節として出す・注記にする・出さない」。節にしないときは `.reason` に根拠を書き、中間 JSON の `maui_excluded_common_logic` に残る)。`.reason` は effect を回答した次の生成で現れ、節にしない処理の `.summary` は回答しない
 - 案件設定: `revision_history`(`{版, 日付, 作成者, 変更内容}` の配列)、`maui_screen_names`(ページ名→画面の呼び名)
 
@@ -42,7 +44,7 @@ SKILL.md の MAUI の入口から生成し、画面別の `intermediate/unresolv
   - `request_params` は要求ファイルの項目を、カンマ区切りで並べる。項目の名前はソースの定義どおりに書く
   - `response_items` は応答ファイルの列を書く。列の並びは `_共通.md` の `response_items` の決まり(`key` を1キー1行)に従う
 - 結果の送信(接頭 `Up_`)は、`api_spec` の2行目として別の行にする。1行目の組とは混ぜない
-  - 結果の送信(`UploadOnlyAsync`)は応答ファイルを受け取らない(契約: `IFtpService` の `UploadOnlyAsync` は sCallType "UP" = send a result file, nothing to download)。応答項目は空欄にせず、応答なしを `response_spec.none_reason`(「応答なし(送信のみ)」)に書く。docx の 5.2 に「応答: 応答なし(送信のみ)」と出し、検査(verify_intermediate)はその明記がある送信を警告にしない
+  - 結果の送信(`UploadOnlyAsync`)は応答ファイルを受け取らない(契約: `IFtpService` の `UploadOnlyAsync` は sCallType "UP" = send a result file, nothing to download)。応答項目は空欄にせず、応答なしを `response_spec.none_reason`(「応答なし(送信専用)」)に書く。docx の 5.2 に「応答: 応答なし(送信専用)」と出し、検査(verify_intermediate)はその明記がある送信を警告にしない
   - 送るファイルの中身は抽出器(`extract_maui_draft.py` の `upload_files`)が機械で読む。先頭行 = `PdaUploadFile.BuildLines` の第1引数 `PdaProtocol.MessageType.○○` のコード、明細行 = 第2引数の PDAFnnModel の `ToUploadString` の `sb.Append` の並び。項目名は案件設定の `maui_approved_names`、無ければモデルのプロパティの行末コメントの日本語。どちらも無い項目は「名称の記載なし」とし、確認項目にはしない(名前が必要なら案件設定の `maui_approved_names` に登録する)。読めない送信は要求項目を空にし、検査の警告(request_spec.params が空)で気づける
 - `db_operations` は、要求の書込みと応答の取得の2つに分けて書く
   - 要求の書込み: 要求ファイルに書く内容を生成する SQL や処理を、`db_op_<action>` の行にする

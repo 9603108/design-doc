@@ -25,7 +25,7 @@ function writeCommonParts(rows, file) {
     const table = new Table({
         width: { size: WIDTHS.reduce((a, b) => a + b, 0), type: WidthType.DXA },
         columnWidths: WIDTHS,
-        rows: [row(['ファイル', '役割', '使う画面'], true),
+        rows: [row(['ファイル', '役割', '使用画面'], true),
             ...rows.map(r => row([r.path, r.role, r.screens.join('、')], false))]
     });
     const document = new Document({
