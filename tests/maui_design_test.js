@@ -135,6 +135,9 @@ try {
     assert.ok(prep.meta.generated_at);
     const prepBody = xmlPart(prepResult.docx);
     assert.match(prepBody, /1\.2 色凡例/);
+    assert.match(prepBody, /※ 例示値: 型・書式・桁数準拠のサンプル値/);
+    assert.match(prepBody, /yyyy\/MM\/dd/);
+    assert.match(prepBody, /2026\/12\/22/);
     for (const term of ['発行 API', 'エラー code', 'TransferOutPrepPage画面']) {
         const at = prepBody.indexOf(term);
         assert.equal(at, -1, term + ': ' + prepBody.slice(Math.max(0, at - 600), at + 50).replace(/<[^>]+>/g, ' '));

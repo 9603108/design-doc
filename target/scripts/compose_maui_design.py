@@ -18,6 +18,7 @@ from _maui_design_rows import add_exit_rows, add_overview, fill_checks, logic_ro
 from _maui_error_facts import Errors
 from _maui_flow_facts import Flow, phases
 from _maui_nav_facts import carried_items, exit_operation, routes, screen_name as page_screen_name, transitions
+from _maui_value_facts import SAMPLE_DATE, date_names, valid_example, value_sources, value_spec
 from _units import split_partials
 from extract_maui_draft import find_methods, method_candidates, vm_sources
 
@@ -46,7 +47,7 @@ class Review:
         self.answers = answers
         self.questions = {}
 
-    def decide(self, key, question, evidence, choices=(), fallback="未確定", limit=60):
+    def decide(self, key, question, evidence, choices=(), fallback="未確定", limit=60, check=None):
         entry = {"question": question, "evidence": evidence, "choices": list(choices)}
         question_id = digest([key, entry])[:20]
         entry.update({"id": question_id, "field": key})
@@ -56,7 +57,7 @@ class Review:
         if question_id not in self.answers:
             return fallback
         answer = self.answers[question_id]
-        if not (answer in choices if choices else business_name(answer, limit)):
+        if not (check(answer) if check else answer in choices if choices else business_name(answer, limit)):
             raise ValueError(f"回答の値が不正: {question_id}")
         entry["answer"] = answer.strip()
         return entry["answer"]
@@ -166,13 +167,6 @@ def _typing(fact):
     return data_type, fmt, length
 
 
-def _example(fact):
-    """例示値。入力欄だけ、Placeholder か初期値(固定の Text)に根拠があるときに書く。これ以外は「-」(ラベル・ボタンの項目名を写さない)。"""
-    if fact["kind"] in ENTRY_TYPES and not fact["readonly"]:
-        return fact["placeholder"] or fact["text"] or "-"
-    return "-"
-
-
 def _noun(fact):
     return "ボタン" if fact["kind"] in ("Button", "ImageButton") else "入力欄" if fact["kind"] in ENTRY_TYPES and not fact["readonly"] else "表示欄"
 
@@ -226,12 +220,12 @@ def _wants_remark_question(fact):
     return fact["kind"] in ("Button", "ImageButton", "AppActionBar") or (fact["kind"] in ENTRY_TYPES and not fact["readonly"])
 
 
-def layout_data(facts, review):
+def layout_data(facts, review, texts, dates):
     groups = {}
     for fact in facts:
         groups.setdefault(_area_key(fact), []).append(fact)
     areas = {}
-    items, initializations = [], []
+    items, initializations, notes = [], [], []
     for group, members in groups.items():
         number = len(areas) + 1
         name, description = _area_name(number, members, review, {a["area_name"] for a in areas.values()})
@@ -266,11 +260,23 @@ def layout_data(facts, review):
         if fact["readonly"] and fact["kind"] in ENTRY_TYPES:
             kind = "Label"
         data_type, fmt, length = _typing(fact)
+        # 値を持つ項目だけフォーマットと例示値を付ける。見出し・固定文言・ボタンは「-」
+        spec, note, example = value_spec(fact, texts, dates), "", "-"
+        if spec:
+            if fmt == "-":
+                data_type, fmt, note = spec
+            example = fact["placeholder"] or fact["text"]
+            if data_type == "date" and fmt == "yyyy/MM/dd":
+                example = SAMPLE_DATE
+            elif not example:
+                example = review.decide(item_id + ".example", "項目の例示値(サンプル)", evidence, fallback="-",
+                                        check=lambda value, shape=fmt: valid_example(value, shape))
+        notes.append(note)
         items.append({
             **evidence, "no": item_id, "item_name": name, "item_type": kind, "area_ref": area["area_no"],
             "screen_no": area["screen_no"], "initial_active": active, "initial_visible": visible,
             "remarks": "", "data_type": data_type, "format": fmt, "length": length,
-            "example": _example(fact), "binding_name": binding or "",
+            "example": example, "binding_name": binding or "",
         })
         initializations.append({"no": item_id, "screen_no": area["screen_no"], "item_name": name,
                                 "active": active, "visible": visible, "initial_value": initial, "src": fact["src"]})
@@ -278,7 +284,7 @@ def layout_data(facts, review):
     # 注意: すべての項目名が決まってから書く(入力欄の「Enter で進む先」が後ろの項目を指すため)
     names = [item["item_name"] for item in items]
     for index, (item, fact) in enumerate(zip(items, facts)):
-        text = _remark(fact, index, names, facts)
+        text = _remark(fact, index, names, facts) + notes[index]
         if _wants_remark_question(fact):
             answer = review.decide(item["no"] + ".remarks", "項目の動作の補足(備考)", {"src": fact["src"], "binding": fact["binding"], "element": fact["name"] or fact["kind"]}, fallback="")
             if answer:
@@ -698,7 +704,7 @@ def diagram_specs(screen_name, mock, events, fronts, backends):
 
 # 「未確定の点」の表示用。確認項目の id(内部用、unresolved.json に残る)は表に出さず、項目番号と項目名つきの文にする。
 ITEM_FIELD_TEXT = {"item_name": "論理名", "active": "初期表示時活性", "visible": "初期表示時表示",
-                   "initial_value": "初期表示時値", "remarks": "動作補足(備考)"}
+                   "initial_value": "初期表示時値", "remarks": "動作補足(備考)", "example": "例示値(サンプル)"}
 # 確認項目の質問文は回答の id の材料なので変えない。未確定の点の表に出すときだけ、名詞止めの表記にする
 QUESTION_TEXT = {
     "画面や業務で使う論理名": "論理名", "画面の概要の目的": "画面概要: 目的", "画面の概要の使う人": "画面概要: 利用者",
@@ -892,7 +898,8 @@ def main():
     review = Review(fingerprint, dictionary, approved["answers"])
     screen_name = review.name("screen_name", Path(args.page).stem, title or view_model_title(args.page),
                               {"src": ref(args.page, 1)})
-    layout, initialization = layout_data(facts, review)
+    texts = value_sources(args.page, draft["source_files"])
+    layout, initialization = layout_data(facts, review, texts, date_names(texts))
     # 3.1 の配置図。ASCII は図の PNG が作れなかったときだけ docx に出る代替
     mock = mock_layout(args.page, layout, {_area_key(f): i["area_ref"] for f, i in zip(facts, layout["items"])})
     layout["diagram_ascii"] = mock_ascii(mock)

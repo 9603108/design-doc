@@ -1657,6 +1657,7 @@ function sectionScreenLayout(sl, data) {
     blocks.push(p('表示仕様（フォーマット・型・備考）:'));
     if (withCaption) blocks.push(buildTableCaption('3', '画面項目一覧（表示仕様）').paragraph);
     blocks.push(buildTable(specHeaders, specRows, specWidths));
+    if (MAUI && withCaption) blocks.push(p('※ 例示値: 型・書式・桁数準拠のサンプル値（実データ以外）'));
     return blocks;
   }
 

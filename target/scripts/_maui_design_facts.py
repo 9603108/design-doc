@@ -204,6 +204,7 @@ def xaml_layout(page):
             "keyboard": attrs.get("Keyboard", ""), "placeholder": literal(attrs.get("Placeholder")),
             "format": literal(attrs.get("Format")) or (string_format and (string_format[1] or string_format[2]).strip()) or "",
             "direction": attrs.get("Direction", ""), "handlers": [h for h in handlers if h],
+            "items_source": binding_path(attrs.get("ItemsSource")) or "",
             "next_field": next_field[1] if next_field else "", "heading_for": None, "tap_disabled": False,
             "bar_keys": [],
             "_node": node, "_heading_node": heading_node,
