@@ -577,6 +577,7 @@ def process_rows(draft, implementation, layout, screen_name, apis, backends, rev
             steps.append(step)
         if not sent:
             steps.extend(exchange_steps())
+        steps.extend(errors.notes(walked))
         if not steps:
             description = review.decide(front_id + ".details", "操作後に行う処理の内容", evidence)
             steps.append({"kind": "process", "description": description, "src": evidence["src"]})

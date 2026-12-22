@@ -8,6 +8,7 @@ from pathlib import Path
 from extract_maui_draft import find_methods
 from _maui_design_facts import code_without_comments, ref
 from _maui_flow_facts import ALERT, constant_text, method_lines, one_line
+from _maui_mutation_facts import mutations
 
 # 入力や画面の状態を変える文。これが無ければ、失敗の後も入力は残り、同じ操作をやり直せる
 CLEARS = re.compile(r'=\s*(?:string\.Empty|"")\s*;|\bReset\w*\s*\(|\.Clear\s*\(\)|GoToAsync\s*\(')
@@ -19,6 +20,7 @@ class Errors:
         self.review = review
         self.flow = None
         self.table = []
+        self.consumed = []
 
     def _read(self, name):
         file = self.root / "Services" / name
@@ -30,6 +32,16 @@ class Errors:
 
     def _after(self, path, line, block):
         """失敗の後に入力が残るか・やり直せるか。"""
+        changed = mutations(self.root, self.flow.units, path, line)
+        if changed:
+            # WHY: 送信前にデータを書き換える流れは、画面がそのままでも再送信の中身が変わり得る
+            evidence = {"code": " ".join(text for _, text in changed)[:600],
+                        "src": [s for number, _ in changed for s in ref(path, number)]}
+            if evidence not in self.consumed:
+                self.consumed.append(evidence)
+            key = f"EX.consumed.{changed[-1][0]}"
+            return (self.review.decide(key + ".input", "失敗の後に入力した値がどうなるか(送信前に書き換える処理がある)", evidence),
+                    self.review.decide(key + ".retry", "失敗の後に同じ操作をしたとき何が行われるか", evidence))
         body = "\n".join(block)
         for name in re.findall(r"(?<![\w.])([A-Z]\w*)\s*\(", body):
             hits = find_methods(self.flow.units, name)
@@ -76,6 +88,16 @@ class Errors:
         situation = "端末内のファイルの保存に失敗" if re.search(r"IOException|UnauthorizedAccess", head) else "その他の失敗"
         self._add(situation, [one_line(m) for m in messages], after, src)
         return f"{situation}した場合は、" + (f"「{one_line(messages[0])}」を表示する" if messages else "文面を出さずに終える")
+
+    def notes(self, items):
+        """送信前の書き換えがある流れの、失敗時の注意の手順。"""
+        lines = {s["line_start"] for item in items if item["type"] == "catch" for s in item["src"]}
+        if not lines or not any(item["type"] == "upload" for item in items):
+            return []
+        files = {s["file"] for item in items if item["type"] == "catch" for s in item["src"]}
+        return [{"kind": "process", "src": evidence["src"], "description": "【失敗時】" + self.review.decide(
+            f"EX.consumed.{evidence['src'][-1]['line_start']}.note", "失敗後に送り直すときの注意", evidence)}
+            for evidence in self.consumed if evidence["src"][-1]["file"] in files]
 
     def no_data(self, path, items):
         """手順のうち「該当なし」の表示を表に足す。"""

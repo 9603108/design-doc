@@ -1856,7 +1856,8 @@ function sectionTriggerGroups(data) {
         blocks.push(h4(`${ko.subNo}.${subNo} [${a.area_no}] ${a.area_name}`));
         const rows = triggers.map(t => {
           const loc = t.location || [];
-          const detail = loc.length > 2 ? formatLocationHierarchy(loc.slice(2)) : '';
+          const detail = loc.length > 2 ? formatLocationHierarchy(loc.slice(2))
+            : MAUI && /「\.」キー|端末の戻る/.test(t.action || '') ? '画面全体' : '';
           return [
             String(t.trigger_no || ''),
             detail,

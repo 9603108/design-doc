@@ -157,6 +157,12 @@ try {
         assert.ok(send.steps.some(step => step.description.startsWith('【' + phase + '】')), phase);
     }
     assert.ok(list.front_processes.find(row => row.name === '初期表示').steps.length > 5);
+    // 送信前にデータを書き換える流れは、失敗後を「残る・できる」と機械で決めない
+    const uploadFailure = list.maui_errors.find(row => row.situation === '要求や結果の送信に失敗');
+    assert.deepEqual([uploadFailure.input_kept, uploadFailure.retry], ['未確定', '未確定']);
+    assert.ok(send.steps.at(-1).description.startsWith('【失敗時】'));
+    const listBody = xmlPart(summary.results.find(result => path.parse(result.page).name === 'TransferOutListPage').docx);
+    assert.ok(listBody.includes('画面全体'));
     assert.ok(fs.statSync(summary.commonParts).size > 0);
     assert.match(xmlPart(summary.commonParts), /ExitPrompt\.cs/);
     const feature = 'InquiryShelfPage';
@@ -229,6 +235,9 @@ try {
     fs.copyFileSync(path.join(root, 'id_scheme.json'), path.join(baseline, 'id_scheme.json'));
     const oldRenderer = path.join(baselineScripts, 'generate_docx.js');
     fs.writeFileSync(oldRenderer, run('git', ['show', 'HEAD:target/scripts/generate_docx.js'], 0).stdout);
+    // 描画が読み込む章の部品も、同じ版のものを並べる
+    fs.writeFileSync(path.join(baselineScripts, '_maui_docx_sections.js'),
+        run('git', ['show', 'HEAD:target/scripts/_maui_docx_sections.js'], 0).stdout);
     const reactInput = path.join(temp, 'ReactExample.json');
     fs.writeFileSync(reactInput, JSON.stringify({
         meta: { feature_name: 'ReactExample', frontend_files: [{ name: 'Screen.tsx', description: '画面定義' }] },
