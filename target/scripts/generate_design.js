@@ -96,6 +96,56 @@ function logicalLabel(intermediate, feature) {
     return !label || label === feature || /^[\x00-\x7f]*$/.test(label) ? feature : label;
 }
 
+// WHY: 論理名が同じ画面は出力先が衝突する。該当する画面だけ、AppRoutes.cs の画面の行にある入庫・出庫を付け、
+//      根拠が無い・付けても重なるときは連番にする。
+function distinctLabels(results) {
+    const count = label => results.filter(result => result.label === label).length;
+    const names = results.map(result => {
+        if (count(result.label) < 2) return result.label;
+        const views = path.dirname(result.page);
+        const routes = path.join(path.dirname(views), 'AppRoutes.cs');
+        const route = path.basename(result.page, path.extname(result.page)).replace(/Page$/, '');
+        const line = fs.existsSync(routes)
+            ? fs.readFileSync(routes, 'utf8').split('\n').find(text => new RegExp('const string ' + route + '\\b').test(text)) : undefined;
+        const side = line?.match(/入庫|出庫/)?.[0];
+        return side ? result.label + '（' + side + '）' : result.label;
+    });
+    const used = new Set(results.filter(result => count(result.label) < 2).map(result => result.label));
+    return names.map((name, index) => {
+        if (count(results[index].label) < 2) return name;
+        const shared = names.filter(other => other === name).length > 1 || name === results[index].label;
+        let number = 1;
+        let unique = shared ? name + number : name;
+        while (used.has(unique)) unique = name + ++number;
+        used.add(unique);
+        return unique;
+    });
+}
+
+// 全画面の生成後に、作業フォルダと docx を画面の論理名へ付け替える
+function publish(results, output) {
+    const done = results.filter(result => result.label);
+    const names = distinctLabels(done);
+    done.forEach((result, index) => {
+        const label = names[index];
+        delete result.label;
+        try {
+            const finalDirectory = path.join(output, label);
+            if (fs.existsSync(finalDirectory)) {
+                throw new Error('既存成果物を保護: ' + finalDirectory);
+            }
+            const finalDocx = '詳細設計書_' + label + '.docx';
+            fs.renameSync(result.docx, path.join(path.dirname(result.docx), finalDocx));
+            fs.renameSync(result.directory, finalDirectory);
+            result.directory = finalDirectory;
+            result.docx = path.join(finalDirectory, 'output', finalDocx);
+        } catch (error) {
+            result.status = 'failed';
+            result.error = error.message;
+        }
+    });
+}
+
 function generate(page, output, options) {
     const feature = path.basename(page, path.extname(page));
     const destination = path.join(output, feature);
@@ -146,15 +196,7 @@ function generate(page, output, options) {
         run(process.execPath, [path.join(scripts, 'generate_docx.js')], env, logPath);
         python('verify_docx_layout.py', [docx]);
         const label = logicalLabel(intermediate, feature);
-        const finalDirectory = path.join(output, label);
-        if (fs.existsSync(finalDirectory)) {
-            throw new Error('既存成果物を保護: ' + finalDirectory);
-        }
-        const finalDocx = path.join(documents, '詳細設計書_' + label + '.docx');
-        fs.renameSync(docx, finalDocx);
-        fs.renameSync(stage, finalDirectory);
-        return { page, status: review.questions.length ? 'review' : 'complete', directory: finalDirectory,
-            docx: path.join(finalDirectory, 'output', path.basename(finalDocx)),
+        return { page, label, status: review.questions.length ? 'review' : 'complete', directory: stage, docx,
             events: draft.events.length, extractorUnresolved: draft.unresolved.length, questions: review.questions.length,
             diagrams: diagramCount };
     } catch (error) {
@@ -255,6 +297,7 @@ function main() {
             return { page, status: 'failed', error: error.message };
         }
     });
+    publish(results, output);
     const failed = results.filter(result => result.status === 'failed').length;
     const review = results.filter(result => result.status === 'review').length;
     const commonParts = values.all || values['common-parts']
@@ -263,9 +306,13 @@ function main() {
     return failed ? 2 : review ? 1 : 0;
 }
 
-try {
-    process.exitCode = main();
-} catch (error) {
-    console.error(error.message);
-    process.exitCode = 2;
+if (require.main === module) {
+    try {
+        process.exitCode = main();
+    } catch (error) {
+        console.error(error.message);
+        process.exitCode = 2;
+    }
 }
+
+module.exports = { distinctLabels };

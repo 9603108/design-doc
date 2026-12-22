@@ -120,6 +120,12 @@ try {
     // 移動依頼準備: 日本語の docx 名、1.1、3.3 の選択欄、計算式、バリデーション、章番号、生成日時
     const prepResult = summary.results.find(result => path.parse(result.page).name === 'TransferOutPrepPage');
     assert.equal(path.basename(prepResult.docx), '詳細設計書_移動依頼準備（出庫）.docx');
+    // 論理名が同じ画面だけ、入庫・出庫(根拠が無ければ連番)を付けて出力名を分ける
+    const { distinctLabels } = require(path.join(scripts, 'generate_design.js'));
+    const named = (name, label) => ({ page: path.join(views, name + '.xaml'), label });
+    assert.deepEqual(distinctLabels([named('TransferInLotDetailPage', '移動詳細'), named('TransferOutLotDetailPage', '移動詳細'),
+        named('TransferOutPrepPage', '移動依頼準備（出庫）'), named('NoRouteAPage', '詳細'), named('NoRouteBPage', '詳細')]),
+    ['移動詳細（入庫）', '移動詳細（出庫）', '移動依頼準備（出庫）', '詳細1', '詳細2']);
     const prep = json(generatedFile(output, 'TransferOutPrepPage', 'intermediate', 'TransferOutPrepPage.json'));
     const viewRow = prep.meta.frontend_files.find(row => row.path === 'Views/TransferOutPrepPage.xaml');
     assert.equal(viewRow.kind, 'xaml');
