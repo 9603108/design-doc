@@ -277,6 +277,20 @@ _GAP_BETWEEN_LAYERS = 68
 _LOOP_LANE_GAP = 36
 _MIN_VIEW_WIDTH = 480
 
+# spec.grid(操作を列に並べる形)の寸法。図の横幅を抑え、docx の本文幅に縮めても文字が読めるようにする。
+_GRID_MARGIN_X = 20
+_GRID_GAP_Y = 32        # 格子より上の縦の並びの間隔(矢印にラベルが無いので詰める)
+_GRID_ENTRY = 26        # 操作の受付から枠まで
+_GRID_PAD = 12          # 枠の内側の余白
+_GRID_LANE = 16         # 枠から戻りの線まで
+_GRID_FRAME_MIN_W = 550 # 戻りの線のラベルと、初期表示の横のノードが収まる幅
+_GRID_COL_GAP = 14
+_GRID_ROW_GAP = 16
+_GRID_LINK_GAP = 18     # マスの中の縦の間隔
+_GRID_SIDE_GAP = 36     # 幹のノードと、その横のノードの間
+_GRID_CHARS = 14        # 1行の文字数。超える分は折り返す
+_GRID_MIN_W = 140
+
 #   input/formula/intermediate/result は derivation_chain 専用（build_derivation_chain_spec.py
 #   が生成、decision は既存styleを流用のため追加不要）。形状は input/result が pill_node
 #   （start/end 相当）、formula/intermediate が rect_node（process 相当）のため、それぞれの
@@ -410,6 +424,78 @@ _STYLE_LEGEND_LABELS = {
 }
 
 
+def _grid_lines(label):
+    return [part[i:i + _GRID_CHARS] for part in _normalize_newlines(label).split("\n")
+            for i in range(0, len(part), _GRID_CHARS)] or [""]
+
+
+def _grid_width(grid, nodes):
+    """格子の1マスの幅と、枠の幅を返す。枠は、戻りの線のラベルと横のノードが収まる幅より狭くしない。"""
+    placed = [nid for cell in grid["cells"] for nid in cell] + [nid for _, nid in grid.get("side", [])]
+    longest = max(len(line) for nid in placed for line in _grid_lines(nodes[nid].get("label", nid)))
+    cell_w = max(_GRID_MIN_W, longest * 12 + 14)
+    columns = min(grid["columns"], len(grid["cells"]))
+    cells_w = columns * cell_w + _GRID_COL_GAP * (columns - 1) + 2 * _GRID_PAD
+    return cell_w, max(_GRID_FRAME_MIN_W, cells_w)
+
+
+def _grid_node(x, y, w, node):
+    """格子と横に置くノード1件。行数に合わせて高くする。返り値: (SVG断片の並び, 高さ)"""
+    style = node.get("style", "process")
+    lines = _grid_lines(node.get("label", node["id"]))
+    h = (48 if style == "data" else 40) + 14 * (len(lines) - 1)
+    if style == "data":
+        parts = [cylinder_generic(x, y, w, h, COLOR["data_fill"], COLOR["border"], "")]
+    elif style == "end":
+        parts = [pill_node(x, y, w, h, COLOR["trigger_fill"], COLOR["border"], "")]
+    else:
+        parts = [rect_node(x, y, w, h, COLOR["node_fill"], COLOR["border"], "")]
+    text_y = y + h / 2 + (8 if style == "data" else 4) - 7 * (len(lines) - 1)
+    parts += [f'<text x="{x + w / 2:.1f}" y="{text_y + 14 * i:.1f}" text-anchor="middle" '
+              f'font-size="12" fill="{COLOR["ink"]}" font-weight="600">{_esc(line)}</text>'
+              for i, line in enumerate(lines)]
+    return parts, h
+
+
+def _draw_grid(grid, nodes, hub, left, frame_w, cell_w):
+    """grid.cells を枠の中に対等に並べる。1マスは上から、操作、その連携先、画面を離れる先。
+
+    hub(操作の受付)から枠へ1本、枠から hub へ戻りの点線を1本引く。操作どうしは線で結ばない
+    (結ぶと、操作に順序や判定があるように見えるため)。
+    返り値: (ノードのSVG, 線のSVG, 下端の y)
+    """
+    cells = grid["cells"]
+    columns = min(grid["columns"], len(cells))
+    cells_left = left + (frame_w - columns * cell_w - _GRID_COL_GAP * (columns - 1)) / 2
+    frame_top = hub["cy_bot"] + _GRID_ENTRY
+    y = frame_top + _GRID_PAD
+    node_parts, line_parts = [], []
+    for first in range(0, len(cells), columns):
+        row_bottom = y
+        for col, cell in enumerate(cells[first:first + columns]):
+            x, top = cells_left + col * (cell_w + _GRID_COL_GAP), y
+            for position, nid in enumerate(cell):
+                if position:
+                    line_parts.append(arrow(x + cell_w / 2, top - _GRID_LINK_GAP, x + cell_w / 2, top,
+                                            COLOR["border"], "a_border"))
+                parts, h = _grid_node(x, top, cell_w, nodes[nid])
+                node_parts += parts
+                top += h + _GRID_LINK_GAP
+            row_bottom = max(row_bottom, top - _GRID_LINK_GAP)
+        y = row_bottom + _GRID_ROW_GAP
+    bottom = y - _GRID_ROW_GAP + _GRID_PAD
+
+    frame = (f'<rect x="{left:.1f}" y="{frame_top:.1f}" width="{frame_w:.1f}" height="{bottom - frame_top:.1f}" rx="10" '
+             f'fill="none" stroke="{COLOR["border"]}" stroke-width="1.2" stroke-dasharray="4,3"/>')
+    line_parts = [frame, arrow(hub["cx"], hub["cy_bot"], hub["cx"], frame_top, COLOR["border"], "a_border")] + line_parts
+    lane_x = left + frame_w + _GRID_LANE
+    line_parts.append(back_edge_path(left + frame_w, (frame_top + bottom) / 2, hub["x_right"], hub["cy_mid"],
+                                     lane_x, COLOR["scenario4"], "a_muted"))
+    if grid.get("return_label"):
+        line_parts.append(f'<text x="{lane_x - 6:.1f}" y="{hub["cy_mid"] - 6:.1f}" text-anchor="end" font-size="11" '
+                          f'fill="{COLOR["ink"]}">{_esc(grid["return_label"])}</text>')
+    return node_parts, line_parts, bottom
+
 def build_flowchart_svg(spec, embed_size=None):
     """nodes/edges 形式の spec から層別レイアウトの flowchart SVG を組み立てる。
 
@@ -419,6 +505,9 @@ def build_flowchart_svg(spec, embed_size=None):
               本関数は _compute_layers() の層番号から座標を自ら計算する「汎用レイアウトエンジン」。
               ノード形状/色は style（start/end/process/decision/data）で分岐し、COLOR 辞書の
               値を踏襲する。
+              spec.grid = {"from": ノードid, "columns": 列数, "cells": [[id, 下に置くid...], ...],
+              "side": [[幹のid, 横に置くid], ...], "return_label": 戻りの線の文} があるときは、cells のノードを
+              層に並べず、from のノードの下の枠に対等に並べる(_draw_grid)。
     接続情報: 呼出元は build_svg()。embed_size は現状レイアウト計算に使わない
               （generate_docx.js の calcAspectFit はPNG実寸とdisplayWidthPxのみを見るため、
               本関数が出すSVGの内部解像度は独立して自動計算してよい。17_構成図生成.md
@@ -434,7 +523,15 @@ def build_flowchart_svg(spec, embed_size=None):
             f'<text x="20" y="60" font-size="13" fill="{COLOR["muted"]}">nodes が空です（spec不備）</text>',
         ])
 
-    layer, valid_edges, back_idx = _compute_layers(nodes, edges)
+    grid = spec.get("grid")
+    grid_ids = ({nid for cell in grid["cells"] for nid in cell}
+                | {nid for _, nid in grid.get("side", [])}) if grid else set()
+    trunk = [n for n in nodes if n["id"] not in grid_ids]
+    margin_x = _GRID_MARGIN_X if grid else _MARGIN_X
+    gap_y = _GRID_GAP_Y if grid else _GAP_BETWEEN_LAYERS
+
+    layer, valid_edges, back_idx = _compute_layers(
+        trunk, [e for e in edges if e.get("from") not in grid_ids and e.get("to") not in grid_ids])
 
     dims = {}
     for n in nodes:
@@ -442,7 +539,7 @@ def build_flowchart_svg(spec, embed_size=None):
         dims[n["id"]] = {"style": style, "w": w, "h": h}
 
     layers = {}
-    for n in nodes:
+    for n in trunk:
         layers.setdefault(layer[n["id"]], []).append(n["id"])
     max_layer = max(layers.keys()) if layers else 0
 
@@ -452,8 +549,14 @@ def build_flowchart_svg(spec, embed_size=None):
     }
     max_row_width = max(row_widths.values()) if row_widths else (_MIN_VIEW_WIDTH - 2 * _MARGIN_X)
 
+    by_id = {n["id"]: n for n in nodes}
+    cell_w, grid_w = _grid_width(grid, by_id) if grid else (0, 0)
+    max_row_width = max(max_row_width, grid_w)
+
     has_back = len(back_idx) > 0
-    view_width = max(_MIN_VIEW_WIDTH, max_row_width + 2 * _MARGIN_X + (_LOOP_LANE_GAP * 3 if has_back else 0))
+    view_width = max(_MIN_VIEW_WIDTH, max_row_width + 2 * margin_x + (_LOOP_LANE_GAP * 3 if has_back else 0)
+                     + (2 * _GRID_LANE if grid else 0))
+    left = (view_width - max_row_width) / 2 if grid else margin_x
 
     coords = {}
     cursor_y = _MARGIN_TOP
@@ -462,7 +565,7 @@ def build_flowchart_svg(spec, embed_size=None):
         if not ids:
             continue
         row_w = row_widths[ln]
-        x_cursor = _MARGIN_X + (max_row_width - row_w) / 2
+        x_cursor = left + (max_row_width - row_w) / 2
         layer_h = max(dims[i]["h"] for i in ids)
         for nid in ids:
             w, h = dims[nid]["w"], dims[nid]["h"]
@@ -472,15 +575,26 @@ def build_flowchart_svg(spec, embed_size=None):
                 "cy_mid": cursor_y + h / 2, "x_right": x_cursor + w,
             }
             x_cursor += w + _NODE_GAP_X
-        cursor_y += layer_h + _GAP_BETWEEN_LAYERS
+        cursor_y += layer_h + gap_y
 
-    content_bottom = cursor_y - _GAP_BETWEEN_LAYERS
+    content_bottom = cursor_y - gap_y
+    grid_nodes, grid_lines = [], []
+    if grid:
+        grid_nodes, grid_lines, content_bottom = _draw_grid(
+            grid, by_id, coords[grid["from"]], left + (max_row_width - grid_w) / 2, grid_w, cell_w)
+        for anchor_id, nid in grid.get("side", []):
+            anchor = coords[anchor_id]
+            x = anchor["x_right"] + _GRID_SIDE_GAP
+            height = 40 + 14 * (len(_grid_lines(by_id[nid].get("label", nid))) - 1)
+            parts, _ = _grid_node(x, anchor["cy_mid"] - height / 2, cell_w, by_id[nid])
+            grid_nodes += parts
+            grid_lines.append(arrow(anchor["x_right"], anchor["cy_mid"], x, anchor["cy_mid"], COLOR["border"], "a_border"))
     view_height = content_bottom + _MARGIN_BOTTOM
 
     # ノード描画
     bg_parts = [f'<rect width="100%" height="100%" fill="{COLOR["bg"]}"/>']
     node_parts = []
-    for n in nodes:
+    for n in trunk:
         nid = n["id"]
         c = coords[nid]
         style = dims[nid]["style"]
@@ -562,12 +676,13 @@ def build_flowchart_svg(spec, embed_size=None):
     if has_back:
         legend_items.append("ループ(点線)")
     legend_y = view_height - 22
+    legend_size = 11 if grid else 10  # 格子の図は docx で縮むので、凡例も7pt以上になる大きさにする
     legend_parts = [
-        f'<line x1="{_MARGIN_X}" y1="{legend_y - 14:.1f}" x2="{view_width - _MARGIN_X:.1f}" y2="{legend_y - 14:.1f}" stroke="{COLOR["border"]}" stroke-width="0.6" opacity="0.4"/>',
-        f'<text x="{_MARGIN_X}" y="{legend_y:.1f}" font-size="10" fill="{COLOR["muted"]}">凡例: {_esc("　".join(legend_items))}</text>',
+        f'<line x1="{margin_x}" y1="{legend_y - 14:.1f}" x2="{view_width - margin_x:.1f}" y2="{legend_y - 14:.1f}" stroke="{COLOR["border"]}" stroke-width="0.6" opacity="0.4"/>',
+        f'<text x="{margin_x}" y="{legend_y:.1f}" font-size="{legend_size}" fill="{COLOR["muted"]}">凡例: {_esc("　".join(legend_items))}</text>',
     ]
 
-    body = bg_parts + arrow_parts + node_parts + legend_parts
+    body = bg_parts + arrow_parts + grid_lines + node_parts + grid_nodes + legend_parts
     return _wrap_svg(view_width, view_height, body, defs_parts=marker_defs)
 
 

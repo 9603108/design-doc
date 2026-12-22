@@ -105,6 +105,9 @@ def add_exit_rows(operation, screen_name, layout, events, details, fronts, group
         texts.insert(0, ("branch", "通信の待ち画面の表示中は、確認を出さずに通信を中止する"))
     steps = [{"step_no": f"ST{n}", "kind": kind, "description": text, "src": operation["src"]}
              for n, (kind, text) in enumerate(texts, 1)]
+    # 2.1 の図に画面を離れる先を描く印(compose_maui_design.diagram_specs が取り出して消す)
+    next(s for s in steps if s["description"].startswith("「はい」"))["_leave"] = (
+        "「はい」で\n前の画面へ戻る" if operation["goes_back"] else "「はい」で\n画面を閉じる")
     fronts.append({"process_id": front_id, "name": "画面を離れる操作", "overview": overview, "area": area_name,
                    "called_by_triggers": called, "steps": steps, "src": operation["src"]})
     for number in range(1, len(operation["keys"]) + 1):

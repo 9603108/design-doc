@@ -574,6 +574,10 @@ def process_rows(draft, implementation, layout, screen_name, apis, backends, rev
                     "description": prefix + description, "src": entry["src"]}
             if entry["type"] == "check":
                 step["_check"] = (prefix, entry["site"]["message"])
+            if entry["type"] == "goto":
+                # 2.1 の図に画面を離れる先を描く印(diagram_specs が取り出して消す)
+                phase = entry.get("phase")
+                step["_leave"] = (f"{phase}は\n" if phase else "") + entry["text"]
             steps.append(step)
         if not sent:
             steps.extend(exchange_steps())
@@ -638,37 +642,54 @@ def validation_rows(sites, messages, layout, facts, issuer, review):
 def diagram_specs(screen_name, mock, events, fronts, backends):
     """構成図の spec(screen_config の diagrams)を、画面の事実から作る。形は 17_構成図生成.md。
 
-    process_structure: 画面表示 -> 初期表示 -> 操作ごとの分岐(どの操作か)。連携を呼ぶ操作の下に連携先を置く。
+    process_structure: イベント駆動の形。画面表示 -> 初期表示 -> 操作の受付(待ち) -> 操作を対等に並べた枠(2〜3列)。
+      操作どうしは結ばず、枠から受付へ戻る。各操作の下に連携先と、画面を離れる先を置く(spec.grid)。
+      画面を離れる先は、手順の印 _leave(C# の遷移の呼出しと、離れる確認)があるものだけ描く。
     screen_structure: 画面の配置図(type=screen_mock)。エリアを枠で描き、枠の中に XAML の行・列どおりラベルと入力欄を並べる。素は _maui_mock_layout.mock_layout。
     """
     be_names = {b["process_id"]: b["name"] for b in backends.values()}
     nodes = [{"id": "start", "label": f"{screen_name}を表示", "style": "start"}]
-    edges, prev, prev_label, ops = [], "start", "", []
+    edges, prev, ops = [], "start", []
+    leaves = {front["process_id"]: list(dict.fromkeys(
+        step.pop("_leave") for step in front["steps"] if "_leave" in step)) for front in fronts}
+    side = []
     for event, front in zip(events, fronts):
         if event["event_code"] == "EV00":
             nodes.append({"id": "init", "label": front["name"], "style": "process"})
             edges.append({"from": "start", "to": "init"})
             prev = "init"
+            for leave in leaves[front["process_id"]]:
+                nodes.append({"id": "init_leave", "label": f"条件により\n{leave}", "style": "end"})
+                edges.append({"from": "init", "to": "init_leave"})
+                side.append(["init", "init_leave"])
+                break
         else:
             ops.append(front)
+    cells = []
+    if ops:
+        nodes.append({"id": "accept", "label": "操作の受付（待ち）", "style": "process"})
+        edges.append({"from": prev, "to": "accept"})
     for i, front in enumerate(ops, 1):
-        decided = len(ops) > 1 and i < len(ops)
-        if decided:
-            nodes.append({"id": f"d{i}", "label": f"{front['name']}か", "style": "decision"})
-            edges.append({"from": prev, "to": f"d{i}", **({"label": prev_label} if prev_label else {})})
         nodes.append({"id": f"op{i}", "label": front["name"], "style": "process"})
-        edges.append({"from": f"d{i}" if decided else prev, "to": f"op{i}",
-                      **({"label": "はい"} if decided else {"label": prev_label} if prev_label else {})})
+        edges.append({"from": "accept", "to": f"op{i}"})
+        cells.append([f"op{i}"])
         called = next((be_names[s["backend_call"]["backend_ref"]] for s in front["steps"]
                        if s["kind"] == "backend_call" and s["backend_call"]["backend_ref"] in be_names), "")
         if called:
             nodes.append({"id": f"be{i}", "label": called, "style": "data"})
             edges.append({"from": f"op{i}", "to": f"be{i}"})
-        prev, prev_label = f"d{i}", "いいえ"
+            cells[-1].append(f"be{i}")
+        for j, leave in enumerate(leaves[front["process_id"]], 1):
+            nodes.append({"id": f"leave{i}_{j}", "label": leave, "style": "end"})
+            edges.append({"from": cells[-1][-1], "to": f"leave{i}_{j}"})
+            cells[-1].append(f"leave{i}_{j}")
+    columns = 1 if len(ops) == 1 else 2 if len(ops) <= 4 else 3
+    grid = {"grid": {"from": "accept", "columns": columns, "cells": cells, "side": side,
+                     "return_label": "画面に残る処理の後は受付へ戻る"}} if ops else {}
     return {
         "process_structure": {"type": "flowchart", "title": "処理構成図", "doc_section": "§2.1",
                               "embed_size": {"width_px": 600, "height_px": 480},
-                              "spec": {"nodes": nodes, "edges": edges}},
+                              "spec": {"nodes": nodes, "edges": edges, **grid}},
         "screen_structure": {"type": "screen_mock", "title": "画面構成図", "doc_section": "§3.1",
                              "embed_size": {"width_px": 640, "height_px": 480},
                              "spec": {"screen": screen_name, **mock}},

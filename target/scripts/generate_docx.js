@@ -442,7 +442,7 @@ function h1(text) {
  * v13: 前に空行を入れて視覚的な区切りを強化（spacing.before を 240 → 720 に拡大）。
  *       ユーザー要望「一番上の項目番号の前に改行を入れて可読性を上げる」への対応。
  */
-function h2(text) {
+function h2(text, opts = {}) {
   // v34: H2 = 大セクション、インデントなし。currentIndent リセット
   // v13 ルール: 一番上の段落番号前で改行する（可読性向上、ユーザー要望）
   // v49 fix: spacing.before: 720 だけでは表直後で効きにくいケースがあるため、
@@ -460,14 +460,15 @@ function h2(text) {
     ],
     spacing: { before: 720, after: 180 },
     pageBreakBefore: false,
-    indent: { left: 0 }
+    indent: { left: 0 },
+    ...opts
   });
 }
 
 /**
  * 見出し H3
  */
-function h3(text) {
+function h3(text, opts = {}) {
   // v34: H3 = 1階層インデント（240 dxa）。後続の p()/buildTable() がこの値を参照する
   // A5（2026-07-18）: TextRun はテキストのみ、書式は styles.paragraphStyles の Heading3 定義に一元化。
   currentIndent = INDENT_PER_LEVEL;
@@ -476,7 +477,8 @@ function h3(text) {
     // A2（2026-07-18）: [FR14] 等の ID を含む見出しは自動的に Bookmark 化される（headingChildren）。
     children: headingChildren(text),
     spacing: { before: 180, after: 120 },
-    indent: { left: currentIndent }
+    indent: { left: currentIndent },
+    ...opts
   });
 }
 
@@ -770,18 +772,22 @@ function getPngDimensions(filePath) {
  * 上限とし、指定 displayWidthPx がそれを超える場合は自動的に縮小する（画像はみ出し防止、
  * 調査で「IPOデータフロー図が本文幅を約6.7cm超過」と判明した問題への対応）。
  * 96dpi 換算: 1 dxa (1/20pt) = 96/1440 px。
- * 接続情報: 入力 = PNGパス + 表示希望幅(px) / 出力 = { width, height } 表示用ピクセル
+ * maxHeightPx を渡すと、高さがそれを超えるときは縦横比を保って幅ごと縮める。
+ * 接続情報: 入力 = PNGパス + 表示希望幅(px) + 高さの上限(px、任意) / 出力 = { width, height } 表示用ピクセル
  */
-function calcAspectFit(pngPath, displayWidthPx) {
+function calcAspectFit(pngPath, displayWidthPx, maxHeightPx = Infinity) {
   const dim = getPngDimensions(pngPath);
   const ratio = dim.height / dim.width;
   const maxWidthPx = Math.floor((CONTENT_WIDTH - currentIndent) * 96 / 1440);
-  const width = Math.min(displayWidthPx, maxWidthPx);
+  const width = Math.min(displayWidthPx, maxWidthPx, Math.floor(maxHeightPx / ratio));
   return {
     width,
     height: Math.round(width * ratio),
   };
 }
+
+// MAUI の 2.1 の図の高さの上限(px)。本文の高さから、章と節の見出しとキャプションの分(3000 dxa = 150pt)を引く。
+const FLOW_FIGURE_MAX_HEIGHT_PX = Math.floor((PAGE_HEIGHT - MARGIN * 2 - 3000) * 96 / 1440);
 
 // =============================================================================
 // A3（2026-07-19）: 図番号・キャプション・読み方定型文
@@ -1366,9 +1372,11 @@ function sectionProcessFlow(data) {
   const events = (data.events || []).filter(e => /^EV\d{2}$/.test(e.legacy_event_code || ''));
 
   // v51: §2 構成図（旧 §3 処理構成図）。§2.1 業務フロー全体 + §2.2 IPO データフロー + §2.3 画面構成図
+  // MAUI は見出し・図・キャプションを同じページに置く(図の高さは FLOW_FIGURE_MAX_HEIGHT_PX で収める)
+  const keep = meta.source_kind === 'maui' ? { keepNext: true } : {};
   const result = [
-    h2('2. 構成図'),
-    h3('2.1 業務フロー全体')
+    h2('2. 構成図', keep),
+    h3('2.1 業務フロー全体', keep)
   ];
   // MAUI の機能名はページの物理名なので、本文には画面の論理名を出す
   const flowName = meta.source_kind === 'maui' && meta.screen_name ? meta.screen_name.replace(/画面$/, '') : featureName;
@@ -1390,7 +1398,8 @@ function sectionProcessFlow(data) {
       try {
         const imgData = fs.readFileSync(diagram.png_path);
         const displayWidth = (diagram.embed_size && diagram.embed_size.width_px) || 600;
-        const { width: w, height: h } = calcAspectFit(diagram.png_path, displayWidth);
+        const { width: w, height: h } = calcAspectFit(diagram.png_path, displayWidth,
+          meta.source_kind === 'maui' ? FLOW_FIGURE_MAX_HEIGHT_PX : undefined);
         const fig = buildFigureCaption('2', processStructureCaptionTitle);
         result.push(...lead(`業務フローの全体像を${fig.label}に示します。`));
         result.push(new Paragraph({
@@ -1398,7 +1407,8 @@ function sectionProcessFlow(data) {
           children: [new ImageRun({
             type: 'png', data: imgData, transformation: { width: w, height: h },
             altText: { title: processStructureCaptionTitle, description: `${flowName}画面の業務フロー`, name: diagram.id }
-          })]
+          })],
+          ...keep
         }));
         result.push(fig.paragraph);
         // B3（2026-07-19）: diagram.reading_note があれば FIGURE_READING_NOTES の代わりに使用（未指定時は従来通りフォールバック）。
