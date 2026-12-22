@@ -4399,9 +4399,11 @@ function main() {
 
   // H1 + TOC
   children.push(h1(`${documentName} ${docTitle}`));
+  // WHY: 画面番号のある案件は、目次の見出しで番号と画面名を示す。番号は案件設定 maui_screen_numbers、章番号は変えない。
+  const screenNumber = (projectConfig.maui_screen_numbers || {})[featureName];
   children.push(new Paragraph({
     children: [new TextRun({
-      text: '目次',
+      text: screenNumber ? `目次　${screenNumber} ${documentName.replace(/画面$/, '')}` : '目次',
       font: FONT_BODY, size: SIZE_H2, bold: true
     })],
     heading: HeadingLevel.HEADING_2,

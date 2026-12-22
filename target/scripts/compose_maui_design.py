@@ -17,7 +17,7 @@ from _maui_common_parts import NOTE as COMMON_NOTE, common_files
 from _maui_design_rows import add_exit_rows, add_overview, fill_checks, logic_rows
 from _maui_error_facts import Errors
 from _maui_flow_facts import Flow, phases
-from _maui_nav_facts import carried_items, exit_operation, routes, screen_name as page_screen_name, transitions
+from _maui_nav_facts import carried_items, exit_operation, plain_name, routes, screen_name as page_screen_name, transitions
 from _maui_value_facts import SAMPLE_DATE, date_names, valid_example, value_sources, value_spec
 from _units import split_partials
 from extract_maui_draft import find_methods, method_candidates, vm_sources
@@ -897,8 +897,8 @@ def main():
             or any(not isinstance(value, str) for value in approved["answers"].values())):
         raise ValueError("回答の形式または入力ハッシュが一致しない")
     review = Review(fingerprint, dictionary, approved["answers"])
-    screen_name = review.name("screen_name", Path(args.page).stem, title or view_model_title(args.page),
-                              {"src": ref(args.page, 1)})
+    screen_name = plain_name(review.name("screen_name", Path(args.page).stem, title or view_model_title(args.page),
+                                         {"src": ref(args.page, 1)}))
     texts = value_sources(args.page, draft["source_files"])
     layout, initialization = layout_data(facts, review, texts, date_names(texts))
     # 3.1 の配置図。ASCII は図の PNG が作れなかったときだけ docx に出る代替

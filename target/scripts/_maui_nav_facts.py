@@ -17,6 +17,15 @@ def _code(path):
     return code_without_comments(Path(path).read_text(encoding="utf-8-sig"))
 
 
+def plain_name(text):
+    """画面名から装飾記号(★など)を除く。丸かっこ・中黒は残す。
+
+    WHY: 画面名は設計書の見出しとファイル名に使うため、表示上の飾りは持ち込まない。表示タイトルそのものを引用する欄には使わない。
+    接続: screen_name と compose_maui_design.py の画面名の決定が呼ぶ。
+    """
+    return re.sub(r"[★☆●○◎■□◆◇▲△▼▽※♪]", "", text).strip()
+
+
 def screen_name(page, project):
     """画面の日本語の呼び名。案件設定 maui_screen_names、XAML の Title、ViewModel の固定 Title の順。読めなければ空。"""
     named = project.get("maui_screen_names", {}).get(Path(page).stem)
@@ -25,8 +34,8 @@ def screen_name(page, project):
     from compose_maui_design import business_name, view_model_title
     title = xaml_layout(str(page))[0] if Path(page).is_file() else ""
     if title and business_name(title):
-        return title
-    return view_model_title(str(page)) if Path(page).is_file() else ""
+        return plain_name(title)
+    return plain_name(view_model_title(str(page))) if Path(page).is_file() else ""
 
 
 def routes(root):

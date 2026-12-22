@@ -134,7 +134,7 @@ function publish(results, output) {
             if (fs.existsSync(finalDirectory)) {
                 throw new Error('既存成果物を保護: ' + finalDirectory);
             }
-            const finalDocx = '詳細設計書_' + label + '.docx';
+            const finalDocx = '詳細設計書_' + (result.number ? result.number + '_' : '') + label + '.docx';
             fs.renameSync(result.docx, path.join(path.dirname(result.docx), finalDocx));
             fs.renameSync(result.directory, finalDirectory);
             result.directory = finalDirectory;
@@ -196,7 +196,9 @@ function generate(page, output, options) {
         run(process.execPath, [path.join(scripts, 'generate_docx.js')], env, logPath);
         python('verify_docx_layout.py', [docx]);
         const label = logicalLabel(intermediate, feature);
-        return { page, label, status: review.questions.length ? 'review' : 'complete', directory: stage, docx,
+        // WHY: 画面番号は案件設定 maui_screen_numbers(ページ名→番号)だけから引く。設定の無い案件は番号なしのまま。
+        const number = json(path.join(intermediate, feature + '_project_config.json')).maui_screen_numbers?.[feature];
+        return { page, label, number, status: review.questions.length ? 'review' : 'complete', directory: stage, docx,
             events: draft.events.length, extractorUnresolved: draft.unresolved.length, questions: review.questions.length,
             diagrams: diagramCount };
     } catch (error) {

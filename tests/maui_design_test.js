@@ -194,6 +194,14 @@ try {
     assert.match(prepXml, /要求ファイル書込み・送信/);
     assert.match(prepXml, /応答ファイル取得/);
 
+    // 画面番号(案件設定)は docx 名と目次の見出しに付く。画面名の装飾記号は除き、XAML の引用は変えない
+    const numbered = path.join(temp, 'numbered.json');
+    fs.writeFileSync(numbered, JSON.stringify({ maui_screen_numbers: { ReceivingListPage: '2-2' } }));
+    const starred = JSON.parse(run(process.execPath, [command, '--page', path.join(views, 'ReceivingListPage.xaml'),
+        '--project-config', numbered, '--output', path.join(temp, 'numbered')], 1).stdout).results[0];
+    assert.equal(path.basename(starred.docx), '詳細設計書_2-2_入荷検品.docx');
+    assert.match(xmlPart(starred.docx), />目次　2-2 入荷検品</);
+
     const fixed = fs.readFileSync(generated(output, inter));
     run(process.execPath, [command, ...probe, '--output', output], 2);
     assert.deepEqual(fs.readFileSync(generated(output, inter)), fixed);
