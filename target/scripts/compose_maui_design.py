@@ -890,7 +890,13 @@ def main():
     descriptions = project.get("file_descriptions", {})
     if not isinstance(descriptions, dict) or any(not business_name(value) for value in descriptions.values()):
         raise ValueError("file_descriptions の値には日本語の説明が必要")
-    fingerprint = digest({"inputs": hashes, "project_config": sha256(project_config_bytes).hexdigest()})
+    # WHY: 画面番号は確認項目の入力でないので指紋に含めない(番号を足しただけで既存の回答が無効にならないようにする)。
+    #      番号を除いた形は、番号を足す前の設定ファイル(字下げ2・末尾改行)と同じバイト列になる。番号が無い案件は生バイトのまま。
+    hashed_bytes = project_config_bytes
+    if "maui_screen_numbers" in project:
+        rest = {key: value for key, value in project.items() if key != "maui_screen_numbers"}
+        hashed_bytes = (json.dumps(rest, ensure_ascii=False, indent=2) + "\n").encode()
+    fingerprint = digest({"inputs": hashes, "project_config": sha256(hashed_bytes).hexdigest()})
     approved = read_json(args.answers) if args.answers else {"input_hash": fingerprint, "answers": {}}
     if (not isinstance(approved, dict) or set(approved) != {"input_hash", "answers"}
             or approved["input_hash"] != fingerprint or not isinstance(approved["answers"], dict)
