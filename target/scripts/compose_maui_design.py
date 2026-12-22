@@ -209,7 +209,8 @@ def _remark(fact, index, names, facts):
         if fact["heading_for"] is not None:
             target = facts[fact["heading_for"]]
             return f"{names[fact['heading_for']]}{_noun(target)}見出し。"
-        return "画面固定表示文言。" if fact["text"] else "実行時値表示項目。"
+        # 固定文言はその文言を示す。文言が無い(実行時値)なら書くことが無いので空(呼出元で「-」になる)
+        return f"固定表示:「{fact['text']}」。" if fact["text"] else ""
     if kind in ("CollectionView", "ListView"):
         return "一覧表示領域。"
     return ""
