@@ -84,7 +84,8 @@ def scan_file(path, rel):
             result["classes"].append({"name": m.group(2), "kind": m.group(1), "line": no})
 
         # 文末が ; の行は呼出や代入なので、宣言の判定から外す。ただし式形式の1行宣言(=>)は宣言として拾う
-        if not line.endswith(";") or "=>" in line:
+        # WHY: 「await X(); // コメント」は ; で終わらず、宣言に見える。await を戻り値の型と読まない(本体の境界が切れて手順が落ちる)
+        if (not line.endswith(";") or "=>" in line) and not re.match(r"(?:await|return|throw|yield|else)\b", line):
             m = METHOD_RE.match(line)
             if m and m.group(1) not in NOT_METHOD:
                 result["methods"].append({"name": m.group(1), "class": current_class, "line": no})

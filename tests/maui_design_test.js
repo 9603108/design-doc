@@ -140,6 +140,25 @@ try {
         assert.equal(at, -1, term + ': ' + prepBody.slice(Math.max(0, at - 600), at + 50).replace(/<[^>]+>/g, ' '));
     }
     assert.match(xmlPart(prepResult.docx, 'word/footer1.xml'), /生成日時: \d{4}\/\d{2}\/\d{2}/);
+    // 足した章と消した文言(設計書の構成の見直し)
+    for (const heading of ['画面の概要', '改訂履歴', '（未記入）', '7. 画面遷移と引き継ぎ', '8. 異常時の動き',
+        '共通の部品は別冊「共通部品一覧.docx」を参照してください。', 'F3 キー押下', '画面を離れる操作']) {
+        assert.ok(prepBody.includes(heading), heading);
+    }
+    for (const term of ['backend_call', '時の処理を実行する（', 'その他</w:t>', '上図は画面操作から', '当画面の論理エリアを定義します', 'DialogService.cs']) {
+        assert.ok(!prepBody.includes(term), term);
+    }
+    assert.doesNotMatch(JSON.stringify(prep.screen_layout.areas), /項目\d+件/);
+    assert.ok(prep.maui_navigation.transitions.some(row => row.direction === '次の画面'));
+    assert.ok(prep.maui_errors.some(row => row.situation === '受信の時間切れ'));
+    const list = json(generatedFile(output, 'TransferOutListPage', 'intermediate', 'TransferOutListPage.json'));
+    const send = list.front_processes.find(row => row.name === '送信の操作');
+    for (const phase of ['検査', '確認', '振り分け', '送信', '成功時', '失敗時']) {
+        assert.ok(send.steps.some(step => step.description.startsWith('【' + phase + '】')), phase);
+    }
+    assert.ok(list.front_processes.find(row => row.name === '初期表示').steps.length > 5);
+    assert.ok(fs.statSync(summary.commonParts).size > 0);
+    assert.match(xmlPart(summary.commonParts), /ExitPrompt\.cs/);
     const feature = 'InquiryShelfPage';
     const outputForPage = path.join(temp, 'single');
     const command = path.join(scripts, 'generate_design.js');

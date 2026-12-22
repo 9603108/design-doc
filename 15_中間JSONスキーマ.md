@@ -17,7 +17,7 @@
 
 | 版 | 変更内容 |
 |:---|:---|
-| MAUI | `meta.source_kind: "maui"` のとき: `messages[]` に `issued_by`(発行元の操作)と `confirm`(確認メッセージ)、`validations_frontend[]` は ViewModel と *Rules の検査から作り `no` は `VL` の連番、`calculations[]`(`no: CA<n>`)と `common_logic[]`(`no: CL<n>`)は Services の候補で内容は確認項目(未回答は「未確定」)、`meta.generated_at` は生成時刻 |
+| MAUI | `meta.source_kind: "maui"` のとき: `messages[]` に `issued_by`(発行元の操作)と `confirm`(確認メッセージ)、`validations_frontend[]` は ViewModel と *Rules の検査から作り `no` は `VL` の連番、`calculations[]`(`no: CA<n>`)と `common_logic[]`(`no: CL<n>`)は Services の候補で内容は確認項目(未回答は「未確定」)、`meta.generated_at` は生成時刻。構成の章用に `maui_overview`(purpose・users・scene・premise)、`maui_revision_history[]`(版・日付・作成者・変更内容)、`maui_navigation`(`transitions[]`・`items[]`)、`maui_errors[]`(situation・message・input_kept・retry・src)、`maui_excluded_common_logic[]`(name・decision・reason・src)、`meta.common_parts_note` |
 | v10 | `events[].source_kind` 新設（`screen`/`internal` 分類、docx §5.1/5.2 分割用） |
 | v15 | `api_spec[].related_db_operations` 新設 |
 | v16 | `process_flows[]` 新設（§6 を業務フェーズ縦糸に再編）。`api_spec[].response_to_screen_mapping` / `related_cache_operations` 新設 |

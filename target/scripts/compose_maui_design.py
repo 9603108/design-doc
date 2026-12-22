@@ -13,8 +13,13 @@ from _maui_design_facts import (
     ENTRY_TYPES, SELECT_TYPES, alert_messages, binding_path, code_without_comments, processing_facts, ref, xaml_layout,
 )
 from _maui_logic_facts import called_services, check_sites, issuers
+from _maui_common_parts import NOTE as COMMON_NOTE, common_files
+from _maui_design_rows import add_exit_rows, add_overview, fill_checks, logic_rows
+from _maui_error_facts import Errors
+from _maui_flow_facts import Flow, phases
+from _maui_nav_facts import carried_items, exit_operation, routes, screen_name as page_screen_name, transitions
 from _units import split_partials
-from extract_maui_draft import vm_sources
+from extract_maui_draft import find_methods, method_candidates, vm_sources
 
 
 def write_json(path, value):
@@ -125,7 +130,7 @@ def _area_name(number, members, review, used=()):
     name = review.decide(f"AR{number}.area_name", "画面エリアの論理名",
                          {"src": first["src"], "element": first["name"] or first["kind"]},
                          fallback=fallback)
-    return name, f"{name}。項目{len(members)}件"
+    return name, name
 
 
 def _area_key(fact):
@@ -451,11 +456,23 @@ def _event_item(event, items, facts):
     return None
 
 
-def process_rows(draft, implementation, layout, screen_name, apis, backends, review, source_paths, uploads, facts):
+def _handler_hit(flow, event):
+    """イベントのハンドラのメソッド。同名が複数なら、イベントが書かれたファイルのもの。"""
+    handler = event["source"]["handler"]
+    for candidate in method_candidates(handler) if handler else ():
+        hits = find_methods(flow.units, candidate)
+        if hits:
+            own = [hit for hit in hits if hit[0]["file"] == event["source"]["file"]]
+            return hits[0] if len(hits) == 1 else own[0] if len(own) == 1 else None
+    return None
+
+
+def process_rows(draft, implementation, layout, screen_name, apis, backends, review, source_paths, uploads, facts,
+                 flow, errors):
     events, fronts, details, groups = [], [], [], {}
     ops = {api["action"]: api for api in apis}
     captions = {"branch": "条件で処理を分ける", "exit": "処理を終了する",
-                "wait": "呼出先の完了を待つ", "assignment": "値を設定する"}
+                "wait": "呼出先の完了を待つ", "assignment": "値を設定する", "process": "処理を行う"}
     for i, event in enumerate(draft["events"], 1):
         code, action = event["event_code"], event["action"]
         event_id, front_id = f"EV{i}", f"FR{i}"
@@ -483,12 +500,19 @@ def process_rows(draft, implementation, layout, screen_name, apis, backends, rev
                 label = review.recall(event_id + ".label", evidence) or item["item_name"]
             else:
                 label = review.name(event_id + ".label", event["ui_label"], "", evidence)
+        # F キーの操作は、項目に結び付いていてもキー番号つきで書く(「F3 キー押下」)
+        key_name = re.fullmatch(r"F\d+", event["ui_label"] or "")
+        if key_name and action == "F キー押下":
+            action = f"{key_name[0]} キー押下"
         area_name = next(a["area_name"] for a in layout["areas"] if a["area_no"] == area)
         # 発生場所の三つ目は、画面項目一覧の項目名の字面のまま書く決まり(verify_intermediate の権威語彙の検査)。
         # 項目に結べない操作(キーだけの操作など)は領域までにする。
         location = [screen_name] if is_initial else [screen_name, area_name] + ([item["item_name"]] if item else [])
-        trigger = f"{screen_name}を表示する。" if is_initial else f"{screen_name}の[{item['no'] if item else area}]{label}で{action}する。"
-        overview = f"{action}時の処理を実行する（{i}）"
+        place = item['no'] if item else area
+        trigger = f"{screen_name}を表示する。" if is_initial else (
+            f"{screen_name}の[{place}]で{action}する。" if key_name else f"{screen_name}の[{place}]{label}で{action}する。")
+        overview = review.decide(front_id + ".overview", "この操作の処理の目的(30字以内)",
+                                 {**evidence, "operation": "初期表示" if is_initial else f"{event['ui_label'] or action}の操作"}, limit=30)
         events.append({"event_code": code, "trigger": trigger, "action": action, "content": overview,
                        "classification": "サーバー(ファイル連携)" if code in uploads else event["classification"],
                        "location": location, "src": event_src})
@@ -500,45 +524,65 @@ def process_rows(draft, implementation, layout, screen_name, apis, backends, rev
                                   "trigger": trigger, "description": trigger, "front_refs": [front_id]})
         if item and not item.get("event_ref"):
             item["event_ref"] = event_id
-        steps = []
-        for fact in implementation_row.get("facts", []):
-            statement = fact["statement"]
-            if "UploadThenDownloadAsync(" in statement or fact in uploads.get(code, []):
+
+        def exchange_steps():
+            added = []
+            for call in draft["exchange_calls"].get(code, []):
+                if call["flow"] not in ops:
+                    continue
+                api = ops[call["flow"]]
+                backend = backends[call["flow"]]
+                if front_id not in backend["called_by_front"]:
+                    backend["called_by_front"].append(front_id)
+                source_ref = ref(source_paths[call["file"]], call["line"])
+                added.append({"kind": "backend_call", "description": "要求ファイルを送信して応答を取得する",
+                              "backend_call": {"backend_ref": backend["process_id"]}, "src": source_ref})
+                mappings = api["response_to_screen_mapping"]
+                if mappings:
+                    added.append({"kind": "response_mapping", "description": "応答を画面項目に反映する",
+                                  "response_mapping": {"backend_ref": backend["process_id"], "transport": "FTP",
+                                                       "mappings": mappings}, "src": source_ref})
+            for call in uploads.get(code, []):
+                backend = backends["result_upload"]
+                if front_id not in backend["called_by_front"]:
+                    backend["called_by_front"].append(front_id)
+                added.append({"kind": "backend_call", "description": "結果ファイルを送信する",
+                              "backend_call": {"backend_ref": backend["process_id"]}, "src": call["src"]})
+            return added
+
+        hit = _handler_hit(flow, event)
+        walked = flow.walk(hit) if hit else []
+        phases(walked)
+        if hit:
+            errors.no_data(hit[0]["path"], walked)
+        steps, sent = [], False
+        for entry in walked:
+            prefix = f"【{entry['phase']}】" if entry.get("phase") else ""
+            if entry["type"] == "upload":
+                added, sent = [] if sent else exchange_steps(), True
+                for step in added:
+                    if step["kind"] == "backend_call":
+                        step["description"] = prefix + step["description"]
+                steps.extend(added)
                 continue
-            kind = fact["kind"]
-            description = review.decide(f"{front_id}.step.{fact['src'][0]['line_start']}",
-                                        "処理の業務上の内容", fact, fallback=captions[kind] + "（詳細未確定）")
-            steps.append({"kind": kind if kind == "branch" else "process", "description": description, "src": fact["src"]})
-        for call in draft["exchange_calls"].get(code, []):
-            if call["flow"] not in ops:
-                continue
-            api = ops[call["flow"]]
-            backend = backends[call["flow"]]
-            if front_id not in backend["called_by_front"]:
-                backend["called_by_front"].append(front_id)
-            source_ref = ref(source_paths[call["file"]], call["line"])
-            steps.append({"kind": "backend_call", "description": "要求ファイルを送信して応答を取得する",
-                          "backend_call": {"backend_ref": backend["process_id"]}, "src": source_ref})
-            mappings = api["response_to_screen_mapping"]
-            if mappings:
-                steps.append({"kind": "response_mapping", "description": "応答を画面項目に反映する",
-                              "response_mapping": {"backend_ref": backend["process_id"], "transport": "FTP", "mappings": mappings},
-                              "src": source_ref})
-        for call in uploads.get(code, []):
-            backend = backends["result_upload"]
-            if front_id not in backend["called_by_front"]:
-                backend["called_by_front"].append(front_id)
-            steps.append({"kind": "backend_call", "description": "結果ファイルを送信する",
-                          "backend_call": {"backend_ref": backend["process_id"]}, "src": call["src"]})
-        # Order steps within each source file. Across methods, the established call order is retained.
-        if steps and all(step.get("src") and step["src"][0]["file"] == steps[0]["src"][0]["file"] for step in steps):
-            steps.sort(key=lambda step: step["src"][0]["line_start"])
+            if entry["type"] == "fact":
+                description = review.decide(f"{front_id}.step.{entry['src'][0]['line_start']}", "処理の業務上の内容",
+                                            entry["fact"], fallback=captions[entry["kind"]] + "（詳細未確定）")
+            else:
+                description = entry.get("text", "")
+            step = {"kind": "branch" if entry["kind"] == "branch" else "process",
+                    "description": prefix + description, "src": entry["src"]}
+            if entry["type"] == "check":
+                step["_check"] = (prefix, entry["site"]["message"])
+            steps.append(step)
+        if not sent:
+            steps.extend(exchange_steps())
         if not steps:
             description = review.decide(front_id + ".details", "操作後に行う処理の内容", evidence)
             steps.append({"kind": "process", "description": description, "src": evidence["src"]})
         for j, step in enumerate(steps, 1):
             step["step_no"] = f"ST{j}"
-        details.append({"event_code": code, "details": [s["description"] for s in steps], "src": evidence["src"]})
+        details.append({"event_code": code, "details": [], "src": evidence["src"]})
         fronts.append({"process_id": front_id, "name": "初期表示" if is_initial else f"{label}の操作",
                        "overview": overview, "area": next(a["area_name"] for a in layout["areas"] if a["area_no"] == area),
                        "called_by_triggers": [{"group_kind": group_kind, "group_category": group_name, "trigger_no": trigger_id}],
@@ -568,39 +612,6 @@ def view_model_title(page):
         if literal and business_name(literal[1]):
             names.add(literal[1])
     return names.pop() if len(names) == 1 else ""
-
-
-def logic_rows(services, review, source_files, issuer, fronts):
-    """5.4 計算式・5.5 共通ロジックの行。候補は機械で拾い、名称・式・内容は確認項目にする(未回答は「未確定」)。"""
-    calculations, common = [], []
-    ids = {front["name"]: front["process_id"] for front in fronts}
-    for service in services:
-        if service["kind"] == "check":
-            continue
-        calculation = service["kind"] == "calculation"
-        rows = calculations if calculation else common
-        key = f"{'CAL' if calculation else 'CL'}.{service['owner']}.{service['name']}"
-        evidence = {"src": service["src"]}
-        name = review.decide(key + ".name", "計算の名称" if calculation else "共通処理の名称", evidence)
-        content = review.decide(key + ".content", "計算の式(業務の言葉)" if calculation else "共通処理の内容(業務の言葉)",
-                                evidence, limit=300)
-        number = f"{'CA' if calculation else 'CL'}{len(rows) + 1}"
-        if calculation:
-            rows.append({"no": number, "name": name, "formula": content, "src": service["src"]})
-        else:
-            call = re.compile(rf"\b{service['owner']}\.{service['name']}\s*\(")
-            callers = dict.fromkeys(
-                ids[caller] for source in source_files if source.endswith(".cs")
-                for line, text in enumerate(code_without_comments(
-                    Path(source).read_text(encoding="utf-8-sig")).splitlines(), 1) if call.search(text)
-                for caller in issuer(source, line).split("・") if caller in ids)
-            # WHY: 操作のハンドラから辿れない呼出し(コンストラクタなど)は、画面を開くときの処理として最初の処理に結ぶ
-            # WHY: description は一覧の概要で 30 字以内の決まりなので名称を使い、内容は処理の欄に書く
-            rows.append({"no": number, "name": name, "description": name[:30], "expression": content,
-                         "used_by_processes_ids": list(callers) or [front["process_id"] for front in fronts[:1]],
-                         "runs_on": "端末アプリ", "processing_steps": [{"no": 1, "kind": "process", "description": content}],
-                         "src": service["src"]})
-    return calculations, common
 
 
 def validation_rows(sites, messages, layout, facts, issuer, review):
@@ -674,7 +685,7 @@ def _screen_label(screen_name):
     return "この画面" if name in ("", "論理名未定", "未確定") else f"{name}画面"
 
 
-def file_rows(page, draft, screen_name, descriptions, review):
+def file_rows(page, draft, screen_name, descriptions, review, shared=()):
     """1.1 の表の行(file・kind・path・description)を返す。説明は読者(業務担当者・設計者)がファイルの役割を分かる日本語1文にする。
 
     WHY: 「画面定義」「画面の実装」のような種類名だけの固定文では、ファイルごとの役割が分からない。
@@ -690,6 +701,9 @@ def file_rows(page, draft, screen_name, descriptions, review):
     rows = []
     for file in [*draft["source_files"], *draft.get("related_files", [])]:
         name = Path(file).name
+        # 3画面以上が使う共通部品は、別冊「共通部品一覧」に1回だけ書く
+        if str(Path(file).resolve()) in shared:
+            continue
         if file.endswith(".xaml"):
             text = f"{label}の配置の定義。題名の帯・入力欄と表示欄・操作キーの帯の並びを決める。"
         elif file.endswith(".xaml.cs"):
@@ -736,6 +750,12 @@ def review_rows(questions, layout, fronts, events, apis, screen_name):
             proc = front.get(m[1], {})
             step = next((s for s in proc.get("steps", []) if s.get("src") and s["src"][0]["line_start"] == int(m[2])), {})
             target, display = "処理の手順", f"{m[1]} {proc.get('name', '')}{' ' + step['step_no'] if step else ''}: 手順の業務上の内容"
+        elif m := re.fullmatch(r"(FR\d+)\.overview", key):
+            target, display = "処理の手順", f"{m[1]} {front.get(m[1], {}).get('name', '')}: 処理の目的(30字以内)"
+        elif key.startswith(("OV.", "NAV.", "EX.")):
+            target, display = {"OV": "画面の概要", "NAV": "画面遷移", "EX": "異常時の動き"}[key.split(".")[0]], q["question"]
+        elif m := re.fullmatch(r"CL\.\w+\.\w+\.(effect|reason|summary)", key):
+            target, display = "共通ロジック", f"{q['question']}(根拠の処理)"
         elif m := re.fullmatch(r"(FR\d+)\.details", key):
             target, display = "処理の手順", f"{m[1]} {front.get(m[1], {}).get('name', '')}: 操作後に行う処理の内容"
         elif m := re.fullmatch(r"EV(\d+)\.label", key):
@@ -841,8 +861,20 @@ def main():
     mock = mock_layout(args.page, layout, {_area_key(f): i["area_ref"] for f, i in zip(facts, layout["items"])})
     layout["diagram_ascii"] = mock_ascii(mock)
     apis, db_ops, backends = exchange_rows(draft, paths, layout, review, naming, uploads, unattached_uploads)
+    errors = Errors(Path(args.page).parent.parent, review)
+    root = Path(args.page).parent.parent
+
+    def screen_of_route(route):
+        page_class = routes(root).get(route, "")
+        return (page_screen_name(root / "Views" / (page_class + ".xaml"), project) if page_class else "") or "次の画面"
+
+    downloads = any("UploadThenDownloadAsync(" in Path(s).read_text(encoding="utf-8-sig")
+                    for s in draft["source_files"] if s.endswith(".cs"))
+    flow = Flow(draft["source_files"], args.page, sites, screen_of_route,
+                lambda path, line, block: errors.describe(path, line, block, downloads))
+    errors.flow = flow
     events, details, fronts, groups = process_rows(
-        draft, implementation, layout, screen_name, apis, backends, review, paths, uploads, facts)
+        draft, implementation, layout, screen_name, apis, backends, review, paths, uploads, facts, flow, errors)
     # 発行元: 画面の操作の名前。初期表示から呼ぶ処理は「初期表示」
     event_names = {event["event_code"]: front["name"] for event, front in zip(events, fronts)}
     issuer = issuers(draft["source_files"], implementation, event_names)
@@ -851,11 +883,22 @@ def main():
                               for name in issuer(source["file"], source["line_start"]).split("・") if name)
         message["issued_by"] = list(names)
     validations = validation_rows(sites, messages, layout, facts, issuer, review)
-    calculations, common_logic = logic_rows(services, review, draft["source_files"], issuer, fronts)
+    fill_checks(fronts, details, validations)
+    operation = exit_operation(args.page, draft["source_files"], flow)
+    if operation:
+        add_exit_rows(operation, screen_name, layout, events, details, fronts, groups)
+    calculations, common_logic, excluded = logic_rows(services, review, draft["source_files"], issuer, fronts)
+    navigation = {"transitions": transitions(args.page, draft["source_files"], project, review),
+                  "items": carried_items(args.page, draft["source_files"], review)}
+    overview = add_overview(review, args.page, screen_name, events, fronts)
+    history = project.get("revision_history") or []
+    if not isinstance(history, list) or any(not isinstance(row, dict) for row in history):
+        raise ValueError("revision_history は {版・日付・作成者・変更内容} の配列にする")
     for i, unknown in enumerate(draft["unresolved"], 1):
         review.decide(f"extraction.{i}", "未確定の操作または連携を確認する", {**unknown,
                       "src": ref(paths.get(unknown["file"], unknown["file"]), unknown["line"])})
-    frontend_files = file_rows(args.page, draft, screen_name, descriptions, review)
+    shared = common_files(Path(args.page).parent)
+    frontend_files = file_rows(args.page, draft, screen_name, descriptions, review, shared)
     pending = review.export(directory)
     shown = review_rows(pending, layout, fronts, events, apis, screen_name)
     parts, unknown = split_partials({"screen_layout": layout, "events": events, "event_processes": details,
@@ -877,11 +920,15 @@ def main():
         #      読者に意味が無いので、MAUI のソースの最上位(Views の1つ上)からの相対パスで出す。最上位の外にあるファイルは名前だけにする。
         # WHY: 画面が使う Services のファイル(extract_maui_draft が related_files に集める)も file_rows が並べる。解析の入力ではないので入力ハッシュには入れない。
         "meta": {"frontend_files": frontend_files,
-                 "screen_name": screen_name, "source_kind": "maui"},
+                 "screen_name": screen_name, "source_kind": "maui",
+                 **({"common_parts_note": COMMON_NOTE} if shared else {})},
         "sections": {**({} if validations else {"validations_none_reason": "最大桁数の指定と、エラーを出して止める検査がソースに無い"}),
                      **({} if messages else {"messages_none_reason": "画面が出す固定の文面がソースに無い"}),
                      "initialization": {"overview": events[0]["content"], "items": initialization},
                      "trigger_groups": groups, "front_processes": fronts, "backend_processes": list(backends.values()),
+                     "maui_overview": overview, "maui_revision_history": history,
+                     "maui_navigation": navigation, "maui_errors": errors.table,
+                     "maui_excluded_common_logic": excluded,
                      "maui_review": {"pending": [{"id": q["id"], "question": q["question"],
                                                   "target": shown[q["id"]][0], "display": shown[q["id"]][1],
                                                   "src": q["evidence"].get("src", [])} for q in pending],

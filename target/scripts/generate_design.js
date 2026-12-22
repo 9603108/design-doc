@@ -163,6 +163,30 @@ function generate(page, output, options) {
     }
 }
 
+// 別冊「共通部品一覧.docx」。3画面以上が使うファイルは各画面の 1.1 に出さず、ここに1回だけ書く
+function buildCommonParts(views, output, projectConfig) {
+    const docx = path.join(output, '共通部品一覧.docx');
+    if (fs.existsSync(docx)) {
+        throw new Error('既存成果物を保護: ' + docx);
+    }
+    const args = [path.join(scripts, '_maui_common_parts.py'), views];
+    if (projectConfig) {
+        args.push('--project-config', projectConfig);
+    }
+    const catalog = spawnSync('python3', args, { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+        env: { ...process.env, PYTHONDONTWRITEBYTECODE: '1' } });
+    if (catalog.status !== 0) {
+        throw new Error('共通部品の集計に失敗: ' + catalog.stderr);
+    }
+    const rows = path.join(output, '共通部品一覧.json');
+    fs.writeFileSync(rows, catalog.stdout);
+    const built = spawnSync(process.execPath, [path.join(scripts, '_maui_common_doc.js'), rows, docx], { encoding: 'utf8' });
+    if (built.status !== 0) {
+        throw new Error('共通部品一覧の作成に失敗: ' + built.stderr);
+    }
+    return docx;
+}
+
 function main() {
     const { values } = parseArgs({
         options: {
@@ -173,6 +197,7 @@ function main() {
             config: { type: 'string' },
             'project-config': { type: 'string' },
             answers: { type: 'string' },
+            'common-parts': { type: 'boolean' },
             source: { type: 'string', multiple: true },
             help: { type: 'boolean' },
         },
@@ -180,7 +205,8 @@ function main() {
     if (values.help) {
         console.log('node target/scripts/generate_design.js (--page <XAML> | --dir <Views> --all) --output <出力先>\n'
             + '単画面オプション [--config <screen_config.json>] [--source <C#>]\n'
-            + '共通オプション [--project-config <project_config.json>] [--answers <answers.json、--dir では <ページ名>.json を置いたディレクトリ>]');
+            + '共通オプション [--project-config <project_config.json>] [--answers <answers.json、--dir では <ページ名>.json を置いたディレクトリ>]\n'
+            + '別冊「共通部品一覧.docx」は --all で自動、単画面は --common-parts で出力先に作る');
         return 0;
     }
     if (Boolean(values.page) === Boolean(values.dir) || Boolean(values.dir) !== Boolean(values.all) || !values.output
@@ -231,7 +257,9 @@ function main() {
     });
     const failed = results.filter(result => result.status === 'failed').length;
     const review = results.filter(result => result.status === 'review').length;
-    console.log(JSON.stringify({ screens: results.length, failed, review, results }, null, 2));
+    const commonParts = values.all || values['common-parts']
+        ? buildCommonParts(path.dirname(pages[0]), output, values['project-config']) : undefined;
+    console.log(JSON.stringify({ screens: results.length, failed, review, commonParts, results }, null, 2));
     return failed ? 2 : review ? 1 : 0;
 }
 

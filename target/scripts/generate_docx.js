@@ -30,6 +30,7 @@ const FORMAT_CONSTITUTION_VERSION = "v55.12";
 
 const fs = require('fs');
 const path = require('path');
+const mauiSections = require('./_maui_docx_sections');
 const {
   Document, Packer, Paragraph: _OriginalParagraph, TextRun, Table, TableRow, TableCell,
   Header, Footer, AlignmentType, PageOrientation,
@@ -403,6 +404,12 @@ function splitByPeriod(text, runOpts = {}) {
  * 本文段落（標準スタイル）
  * v13: テキスト内の「。」毎に内部改行（splitByPeriod）
  */
+// MAUI の設計書は、章の決まり文句の導入文・空の小ブロック・中身の無い中間見出しを出さない(main が入力の種類で立てる)
+let MAUI = false;
+function lead(text) {
+  return MAUI ? [] : [p(text)];
+}
+
 function p(text, opts = {}) {
   // v34: currentIndent を参照して本文段落にも階層インデントを適用
   return new Paragraph({
@@ -1253,7 +1260,7 @@ function sectionDocInfo(meta) {
   if (frontendFiles.length > 0) {
     blocks.push(h3('1.1 フロントエンド構成ファイル'));
     // WHY: HTML からの抽出の文は source_html がある画面だけに出す(TSX 等の画面に HTML の文を出さない)
-    blocks.push(p(meta.source_html
+    blocks.push(...lead(meta.source_html
       ? '当画面を構成するフロントエンドファイル（HTML本体・CSS・JavaScript・外部CDN）の一覧です。HTML 内の <link rel="stylesheet"> および <script src="..."> から自動抽出されています。'
       : '当画面を構成するフロントエンドファイルの一覧です。'));
     const frontRows = frontendFiles.map(f => [
@@ -1266,6 +1273,7 @@ function sectionDocInfo(meta) {
       frontRows,
       [2, 7, 6]
     ));
+    if (meta.common_parts_note) blocks.push(p(meta.common_parts_note));
   }
 
   // §1.2 バックエンド構成ファイル（v49 で §1.3 から繰上げ）
@@ -1291,7 +1299,7 @@ function sectionDocInfo(meta) {
   // MAUI は出した小節の数で番号を振る(1.2 が無い画面で 1.1 の次が 1.3 にならないように)
   const colorNo = meta.source_kind === 'maui' ? 1 + [frontendFiles, backendFiles].filter(list => list.length > 0).length : 3;
   blocks.push(h3(`1.${colorNo} 本書の色の読み方`));
-  blocks.push(p('本書内の表で使用する背景色の意味は次のとおりです。色の意味は本書全体で統一しています。'));
+  blocks.push(...lead('本書内の表で使用する背景色の意味は次のとおりです。色の意味は本書全体で統一しています。'));
   blocks.push(buildTable(
     ['色', '意味'],
     [
@@ -1364,7 +1372,7 @@ function sectionProcessFlow(data) {
   ];
   // MAUI の機能名はページの物理名なので、本文には画面の論理名を出す
   const flowName = meta.source_kind === 'maui' && meta.screen_name ? meta.screen_name.replace(/画面$/, '') : featureName;
-  result.push(p(`${flowName}画面の業務フローを以下に示します。画面表示から主要な業務操作の完了までの一連の操作シーケンスを表現します。`));
+  result.push(...lead(`${flowName}画面の業務フローを以下に示します。画面表示から主要な業務操作の完了までの一連の操作シーケンスを表現します。`));
 
   // §3.1 処理構成図 PNG 埋め込み
   const diagram = (data.diagrams || []).find(d => d && d.id === 'process_structure');
@@ -1384,7 +1392,7 @@ function sectionProcessFlow(data) {
         const displayWidth = (diagram.embed_size && diagram.embed_size.width_px) || 600;
         const { width: w, height: h } = calcAspectFit(diagram.png_path, displayWidth);
         const fig = buildFigureCaption('2', processStructureCaptionTitle);
-        result.push(p(`業務フローの全体像を${fig.label}に示します。`));
+        result.push(...lead(`業務フローの全体像を${fig.label}に示します。`));
         result.push(new Paragraph({
           alignment: AlignmentType.CENTER,
           children: [new ImageRun({
@@ -1396,7 +1404,7 @@ function sectionProcessFlow(data) {
         // B3（2026-07-19）: diagram.reading_note があれば FIGURE_READING_NOTES の代わりに使用（未指定時は従来通りフォールバック）。
         const processStructureReadingNote = diagram.reading_note || FIGURE_READING_NOTES.process_structure;
         if (processStructureReadingNote) {
-          result.push(p(processStructureReadingNote));
+          result.push(...lead(processStructureReadingNote));
         }
         processStructureEmbedded = true;
       } catch (e) {
@@ -1523,7 +1531,7 @@ function sectionScreenLayout(sl, data) {
       // B3（2026-07-19）: diagram.caption が指定されていれば優先使用、未指定なら diagram.title にフォールバック。
       const screenStructureCaptionTitle = diagram.caption || diagram.title || '画面構成図';
       const fig = buildFigureCaption('3', screenStructureCaptionTitle);
-      figure.push(p(`当画面の論理エリア構成を${fig.label}に示します。`));
+      figure.push(...lead(`当画面の論理エリア構成を${fig.label}に示します。`));
       const imgData = fs.readFileSync(diagram.png_path);
       // PNG実寸からアスペクト比固定で h 算出（横伸び問題対策、v8）
       const displayWidth = (diagram.embed_size && diagram.embed_size.width_px) || 640;
@@ -1545,7 +1553,7 @@ function sectionScreenLayout(sl, data) {
       // B3（2026-07-19）: diagram.reading_note があれば FIGURE_READING_NOTES の代わりに使用。
       const screenStructureReadingNote = diagram.reading_note || FIGURE_READING_NOTES.screen_structure;
       if (screenStructureReadingNote) {
-        figure.push(p(screenStructureReadingNote));
+        figure.push(...lead(screenStructureReadingNote));
       }
       svgEmbedded = true;
     } catch (e) {
@@ -1563,7 +1571,7 @@ function sectionScreenLayout(sl, data) {
   const areas = (sl && sl.areas) || [];
   if (areas.length > 0) {
     result.push(h3('3.2 画面エリア一覧'));
-    result.push(p('当画面の論理エリアを定義します。§4 トリガー や §5 処理詳細 で画面項目に言及する際は、ここに定義された「エリア名」「エリア#」と一致した語彙で記述されます。'));
+    result.push(...lead('当画面の論理エリアを定義します。§4 トリガー や §5 処理詳細 で画面項目に言及する際は、ここに定義された「エリア名」「エリア#」と一致した語彙で記述されます。'));
     const areaRows = areas.map(a => [
       String(a.area_no || ''),
       a.area_name || '',
@@ -1583,7 +1591,7 @@ function sectionScreenLayout(sl, data) {
   //          エリア#列は H4 見出しに昇格するため表から削除。
   // 接続情報: 出力 = h3('4.3') + h4('4.3.X [A?] エリア名画面項目一覧') x area数 + 各 buildTable
   result.push(h3('3.3 画面項目一覧'));
-  result.push(p('画面エリアごとに項目を一覧します。No は画面全体の通し番号で、§4 トリガー／§5 処理詳細から画面項目に言及する際の参照キーになります。'));
+  result.push(...lead('画面エリアごとに項目を一覧します。No は画面全体の通し番号で、§4 トリガー／§5 処理詳細から画面項目に言及する際の参照キーになります。'));
 
   // area_no → items[] のグループ化マップ
   const itemsByArea = new Map();
@@ -1794,7 +1802,7 @@ function sectionTriggerGroups(data) {
   const blocks = [
     h2('4. トリガー'),
     // v50.5: 旧形式 [F00X] ハードコードを id_scheme.json 経由で動的化（sectionFrontProcesses / sectionBackendProcesses と同方針）
-    p(`当画面で処理を起動するトリガーを「画面操作」「自動」「外部」の3種に分類して網羅します。各トリガーの「処理内容」列には、事前チェックと呼出先のフロント処理ID（→ [${getCategoryPrefix('front_process', 'FR')}#]）を記述します。詳細は §5.1 フロント処理 を参照してください。`)
+    ...lead(`当画面で処理を起動するトリガーを「画面操作」「自動」「外部」の3種に分類して網羅します。各トリガーの「処理内容」列には、事前チェックと呼出先のフロント処理ID（→ [${getCategoryPrefix('front_process', 'FR')}#]）を記述します。詳細は §5.1 フロント処理 を参照してください。`)
   ];
 
   // kind 順に H3 で並べる
@@ -2041,7 +2049,7 @@ function sectionFrontProcesses(frontProcesses, opts = {}) {
     // v50.5: 旧形式 F001〜 / B00X ハードコードを排除、id_scheme.json prefix 経由で動的化。
     //         意味合い: id_scheme.json で prefix を変更したら docx 説明文も自動追従する単一拘束点設計
     // v51 憲法: 章構成 §4 トリガー / §5 処理詳細 / §5.2 バック処理
-    p(`業務担当者が起動した処理（§4 トリガー）に対し、画面側で実行される処理本体です。各処理は ${getCategoryPrefix('front_process', 'FR')}1〜の連番 ID で識別され、業務操作カテゴリ（エリア）でグルーピングしています。API 実行（→ ${getCategoryPrefix('backend_process', 'BE')}#）で §5.2 バック処理 と連結されます。`),
+    ...lead(`業務担当者が起動した処理（§4 トリガー）に対し、画面側で実行される処理本体です。各処理は ${getCategoryPrefix('front_process', 'FR')}1〜の連番 ID で識別され、業務操作カテゴリ（エリア）でグルーピングしています。API 実行（→ ${getCategoryPrefix('backend_process', 'BE')}#）で §5.2 バック処理 と連結されます。`),
     // A2（2026-07-18）: h4/h5 は目次(TOC)範囲外のため、カテゴリ内の全処理を俯瞰する一覧表を追加。
     ...buildProcessIndexTable(frontProcesses, 'process_id', 'name', 'overview')
   ];
@@ -2274,7 +2282,7 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
   const blocks = [
     h3(`${prefix} バックエンド処理`),
     // v50.5: 旧形式 B001〜 ハードコードを id_scheme.json prefix 経由で動的化
-    p(`フロント処理（§5.1）から呼ばれるバック側の処理本体です。各処理は ${getCategoryPrefix('backend_process', 'BE')}1〜の連番 ID で識別され、業務機能カテゴリ（エリア）でグルーピングしています。1 API エンドポイント (method + path + action) = 1 バック処理 の原則で対応します。`),
+    ...lead(`フロント処理（§5.1）から呼ばれるバック側の処理本体です。各処理は ${getCategoryPrefix('backend_process', 'BE')}1〜の連番 ID で識別され、業務機能カテゴリ（エリア）でグルーピングしています。1 API エンドポイント (method + path + action) = 1 バック処理 の原則で対応します。`),
     // A2（2026-07-18）: h4/h5 は目次(TOC)範囲外のため、カテゴリ内の全処理を俯瞰する一覧表を追加。
     ...buildProcessIndexTable(backendProcesses, 'process_id', 'name', 'overview')
   ];
@@ -2284,12 +2292,15 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
   let areaIdx = 0;
   for (const { area, items } of grouped) {
     areaIdx++;
-    blocks.push(h4(`${prefix}.${areaIdx} ${area}`));
+    // 区分が「その他」1つだけなら中間見出しは中身が無いので出さない(MAUI)
+    const flat = MAUI && grouped.length === 1 && area === 'その他';
+    if (!flat) blocks.push(h4(`${prefix}.${areaIdx} ${area}`));
 
     let procIdx = 0;
     for (const bp of items) {
       procIdx++;
-      blocks.push(h5(`${prefix}.${areaIdx}.${procIdx} [${bp.process_id}] ${bp.name || ''}`));
+      blocks.push(flat ? h4(`${prefix}.${procIdx} [${bp.process_id}] ${bp.name || ''}`)
+        : h5(`${prefix}.${areaIdx}.${procIdx} [${bp.process_id}] ${bp.name || ''}`));
       // v51 §19 1 文 1 概念ルール: overview + overview_details[] を bullet 描画
       //  意味合い: バック処理概要が句点 2+ で「。」連結マルチステートメント状態だった旧式を解消
       //  接続情報: bp.overview / bp.overview_details / 16_docx出力ハンドオフ.md §19
@@ -2752,7 +2763,7 @@ function sectionProcesses(data, maps) {
     .map(([k, label]) => `${label} §${SEC5[k]}`)
     .join(' / ');
   const tail = catalogs ? `処理が呼出すカタログ（${catalogs}）が続きます。` : '';
-  blocks.splice(1, 0, p(`§4 で起動された各処理の本体です。フロント側（§5.1）とバック側（§5.2）に責務を分離し、フロント処理の backend_call ステップで両者が連結されます。${tail}`));
+  blocks.splice(1, 0, ...lead(`§4 で起動された各処理の本体です。フロント側（§5.1）とバック側（§5.2）に責務を分離し、フロント処理の backend_call ステップで両者が連結されます。${tail}`));
   return blocks;
 }
 
@@ -3210,11 +3221,11 @@ function sectionMessages(messages, opts = {}) {
       heading,
       buildTableCaption(prefix, 'メッセージ一覧').paragraph,
       buildTable(
-        [getIdHeaderLabel('message', 'self'), 'メッセージID', '種別', '本文', '発行元の操作'],
-        messages.map(m => [String(m.message_id || ''), m.code || '', m.confirm ? '確認' : kinds[m.severity] || '',
+        ['メッセージID', '種別', '本文', '発行元の操作'],
+        messages.map(m => [String(m.message_id || ''), m.confirm ? '確認' : kinds[m.severity] || '',
           m.message || '', (m.issued_by || []).join('\n') || '—']),
-        [2, 3, 2, 8, 5],
-        { rowFill: (row) => (row[2] === 'エラー' ? FILL_ERROR : row[2] === '警告' ? FILL_WARNING : undefined) }
+        [3, 2, 8, 5],
+        { rowFill: (row) => (row[1] === 'エラー' ? FILL_ERROR : row[1] === '警告' ? FILL_WARNING : undefined) }
       )
     ];
   }
@@ -4036,7 +4047,7 @@ function sectionCommonLogic(commonLogic, opts = {}) {
   //          参照される業務横断ロジックの個別仕様カタログである旨を明示。
   //          例示は実装言語・特定の型名に依らない言い方にする（対象システムの言語を問わず読めるため）。
   // 接続情報: sectionCommonLogic の章見出し直後に出す導入文。
-  blocks.push(p('§5.1 フロント処理 / §5.2 バック処理 の各処理仕様表内で「小数の精度を保つ計算」「端数処理」等として参照される、業務横断で使われる共通ビジネスロジックの個別仕様カタログです。各 CL は「概要表 → 入力 → 処理 → 出力 → エラー」の順で展開されます。'));
+  blocks.push(...lead('§5.1 フロント処理 / §5.2 バック処理 の各処理仕様表内で「小数の精度を保つ計算」「端数処理」等として参照される、業務横断で使われる共通ビジネスロジックの個別仕様カタログです。各 CL は「概要表 → 入力 → 処理 → 出力 → エラー」の順で展開されます。'));
   // A2（2026-07-18）: h4 は目次(TOC)範囲外のため、カテゴリ内の全 CL を俯瞰する一覧表を追加。
   blocks.push(...buildProcessIndexTable(commonLogic, 'no', 'name', 'description'));
 
@@ -4102,7 +4113,7 @@ function sectionCommonLogic(commonLogic, opts = {}) {
       ['動作場所', cl.runtime_location || '（未指定）'],
       ['呼出元', callerDisplay],
       ['呼出先', calleeDisplay]
-    ];
+    ].filter(row => !MAUI || row[1] !== '（該当なし）');
     // 分類見直し欄: _classification_review='CA 統合候補' の場合のみ表示
     // 意味合い: v51 §16 「CL = システム全体スコープ限定」違反疑いを docx 上でマーク。
     //           業務担当者が CL → CA 物理移動の要否をレビュー可能にする。
@@ -4152,6 +4163,8 @@ function sectionCommonLogic(commonLogic, opts = {}) {
         inputRows,
         inputColRatios
       ));
+    } else if (MAUI) {
+      blocks.pop();
     } else {
       blocks.push(p('（該当なし）'));
     }
@@ -4226,6 +4239,8 @@ function sectionCommonLogic(commonLogic, opts = {}) {
         outRows,
         outColRatios
       ));
+    } else if (MAUI) {
+      blocks.pop();
     } else {
       blocks.push(p('（該当なし）'));
     }
@@ -4252,6 +4267,8 @@ function sectionCommonLogic(commonLogic, opts = {}) {
         errRows,
         [1, 5, 2, 5]
       ));
+    } else if (MAUI) {
+      blocks.pop();
     } else {
       blocks.push(p('（該当なし）'));
     }
@@ -4359,6 +4376,8 @@ function main() {
   _allKnownIds = collectAllProcessIds(data);
 
   // 全セクションを順次組み立て
+  MAUI = meta.source_kind === 'maui';
+  const mauiParts = { h2, h3, p, buildTable, note: mauiSourceNote };
   const children = [];
 
   // H1 + TOC
@@ -4393,6 +4412,7 @@ function main() {
   //   §1 文書情報 / §2 構成図 / §3 画面レイアウト / §4 トリガー / §5 処理詳細 / §6 メッセージ
   // 旧 §2 改訂履歴 は廃止（git log で代替、設計書本文に含めない）。
   // 旧 §3 処理構成図 は §2 構成図 にリネーム（IPO/画面構成図含む）。
+  if (MAUI) children.push(...mauiSections.frontMatter(data, mauiParts));
   children.push(...sectionDocInfo(meta));
   children.push(...sectionProcessFlow(data));          // §2 構成図（旧 §3）
   children.push(...sectionScreenLayout(data.screen_layout, data));  // §3 画面レイアウト（旧 §4）
@@ -4404,6 +4424,7 @@ function main() {
   // v51: メッセージは §6 独立章（旧 §7）
   children.push(...sectionMessages(data.messages, { prefix: '6', errorCodeByMessageId: buildErrorCodeByMessageId(data),
     maui: meta.source_kind === 'maui' }));
+  if (MAUI) children.push(...mauiSections.navigationAndErrors(data, mauiParts));
   // A2（2026-07-18）: 巻末 ID 索引。目次(TOC)が個別処理(h4/h5)を拾わない代わりに、
   // 全 ID をクリック1回で該当箇所へジャンプできる逆引き表として提供する。
   if (meta.source_kind === 'maui') {
