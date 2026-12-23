@@ -5,7 +5,7 @@ from hashlib import sha256
 from pathlib import Path
 from xml.parsers import expat
 
-from extract_maui_draft import body_end, command_name, find_methods, load_cs_units, method_candidates
+from extract_maui_draft import body_end, command_name, find_methods, load_cs_units, match_bracket, method_candidates
 from maui_xaml_scan import is_event_attr
 
 
@@ -297,15 +297,19 @@ def processing_facts(draft):
     return implementations, by_name
 
 
-def alert_messages(source_files, page, hashes, sites=()):
-    """Read the second argument of known dialog calls when it is a literal or a constant.
+def alert_messages(source_files, page, hashes, sites=(), unread=None):
+    """Read the second argument of known dialog calls (literal, interpolated literal or constant).
 
     sites は _maui_logic_facts.check_sites の結果。検査の箇所の文面も一覧に入れ、各 site に message を書き戻す。
+    unread(list)を渡すと、文面が読めない呼出し(変数・関数の戻りなど)を {file, line, text: None} で足す。
+    接続: compose_maui_design.py の main が呼ぶ。
     """
+    # WHY: 循環 import を避けるため関数内で読む(_maui_service_calls は extract_maui_draft を読む)
+    from _maui_service_calls import _args, _mask
+
     csharp_string = CSHARP_STRING
-    argument = rf"({csharp_string}|[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)"
-    alert = re.compile(rf"\b(ShowAlertAsync|ShowErrorAsync|ShowWarningAsync|ShowConfirmAsync|DisplayAlert)\s*\("
-                       rf"\s*(?:{csharp_string}|[\w.]+)\s*,\s*{argument}\s*[,)]")
+    # WHY: 引数は改行・入れ子の括弧・補間を含むので、正規表現で切らず括弧の対応で切り出す
+    alert = re.compile(r"\b(ShowAlertAsync|ShowErrorAsync|ShowWarningAsync|ShowConfirmAsync|DisplayAlert)\s*\(")
     project = Path(page).parent.parent
     project_files = {}
     messages = {}
@@ -314,34 +318,49 @@ def alert_messages(source_files, page, hashes, sites=()):
         if not source_file.lower().endswith(".cs"):
             continue
         text = code_without_comments(Path(source_file).read_text(encoding="utf-8-sig"))
-        for match in alert.finditer(text):
-            calls.append((*match.groups(), source_file, text.count("\n", 0, match.start()) + 1, None))
-    calls += [("", site["raw"], site["file"], site["line"], site) for site in sites]
-    for call, raw, source_file, line, site in calls:
+        # ダイアログの実装そのものは引数の中継なので、呼出しに数えない
+        if source_file.endswith("DialogService.cs"):
+            continue
+        code = _mask(text, True)
+        for match in alert.finditer(code):
+            args = _args(text, code, match.end() - 1)
+            # 宣言(string title, string message)と、文面の無い形は呼出しではない
+            if len(args) < 2 or args[1].startswith("string "):
+                continue
+            line = text.count("\n", 0, match.start()) + 1
+            end = line + text[match.start():match_bracket(code, match.end() - 1)].count("\n")
+            raw = re.sub(r"^message\s*:\s*", "", args[1])
+            calls.append((match[1], raw, source_file, line, None, end))
+    calls += [("", site["raw"], site["file"], site["line"], site, site["line"]) for site in sites]
+    missed = []
+    for call, raw, source_file, line, site, end in calls:
         sources = ref(source_file, line)
-        if not raw.startswith('"'):
-            owner, *_, field = raw.split(".")
-            if owner == "Messages":
+        if re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", raw):
+            owner, *_, field = raw.split(".") if "." in raw else ("", raw)
+            if owner in ("", "Messages"):
                 owner = Path(source_file).stem
             if owner not in project_files:
                 project_files[owner] = [file for file in project.rglob(owner + ".cs")
                                         if not {"obj", "bin", "Tests", ".git"}.intersection(file.relative_to(project).parts)]
             files = project_files[owner]
-            if len(files) != 1:
-                continue
-            constant = files[0]
-            data = constant.read_bytes()
-            hashes[str(constant.resolve())] = sha256(data).hexdigest()
-            constant_text = data.decode("utf-8-sig")
-            constants = list(re.finditer(rf"\bconst\s+string\s+{re.escape(field)}\s*=\s*({csharp_string})\s*;",
-                                         constant_text))
+            constants = []
+            if len(files) == 1:
+                constant = files[0]
+                data = constant.read_bytes()
+                constant_text = data.decode("utf-8-sig")
+                constants = list(re.finditer(rf"\bconst\s+string\s+{re.escape(field)}\s*=\s*({csharp_string})\s*;",
+                                             constant_text))
             if len(constants) != 1:
+                missed.append((source_file, line, end, site))
                 continue
+            hashes[str(constant.resolve())] = sha256(data).hexdigest()
             raw = constants[0][1]
             sources += ref(constant, constant_text.count("\n", 0, constants[0].start()) + 1)
         try:
-            message = json.loads(raw)
+            # 補間文字列は {名前} を残した文面にする
+            message = json.loads(raw[1:] if raw.startswith('$"') else raw)
         except json.JSONDecodeError:
+            missed.append((source_file, line, end, site))
             continue
         if not message:
             continue
@@ -361,6 +380,12 @@ def alert_messages(source_files, page, hashes, sites=()):
         row["src"].extend(source for source in sources if source not in row["src"])
         if site is not None:
             site["message"] = message
+    if unread is not None:
+        for source_file, line, end, site in missed:
+            # 検査の箇所が同じ呼出しの文面を持つときは、確認項目にしない
+            if site is None and not any(s.get("message") and str(s["file"]) == str(source_file)
+                                        and line <= s["line"] <= end for s in sites):
+                unread.append({"file": source_file, "line": line, "text": None})
     for i, message in enumerate(messages.values(), 1):
         prefix = {"error": "E", "warning": "W", "info": "I"}[message["severity"]]
         message["message_id"] = message["code"] = f"MS{prefix}{i:05d}"

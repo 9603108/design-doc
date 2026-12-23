@@ -440,16 +440,19 @@ def exchange_rows(draft, source_paths, layout, review, naming, uploads, unattach
 def add_prompt_messages(messages, prompts, source_paths, review):
     """共通部品(ExitPrompt など)を通して出すメッセージを、6章の行(alert_messages と同じ形)に足す。
 
-    WHY: ViewModel に Show*Async が現れないので alert_messages が拾わない。文面が読めないものは確認項目にする。
-    接続: main() が alert_messages の直後に呼ぶ(下書きの prompt_calls)。
+    WHY: ViewModel に Show*Async が現れない呼出しは alert_messages が拾わない。文面が読めないものは確認項目にする。
+    接続: main() が alert_messages の直後に呼ぶ(下書きの prompt_calls と、alert_messages の unread)。
     """
     by_text = {row["message"]: row for row in messages}
     for call in prompts:
         sites = ref(source_paths[call["file"]], call["line"])
         text = call["text"]
         if not text:
-            review.decide(f"MS.{call['file']}.{call['line']}", "表示するメッセージの文面", {"src": sites})
-            continue
+            # WHY: 文面は改行や {名称} を含むので、論理名の検査ではなく空でないことだけを見る。回答があれば6章の行にする
+            text = review.decide(f"MS.{call['file']}.{call['line']}", "表示するメッセージの文面", {"src": sites},
+                                 fallback=None, check=lambda value: bool(value.strip()))
+            if not text:
+                continue
         row = by_text.get(text)
         if row is None:
             severity = "error" if "失敗" in text or "エラー" in text else (
@@ -867,6 +870,8 @@ def review_rows(questions, layout, fronts, events, apis, screen_name):
             display = f"{asked}(根拠処理)"
         elif re.fullmatch(r"VL\.\w+\.\d+\.(field|rule)", key):
             target, display = "バリデーション", f"「{q['evidence']['message']}」: {asked}"
+        elif key.startswith("MS."):
+            target, display = "メッセージ", f"{asked}(根拠処理)"
         elif key.startswith("extraction."):
             # WHY: 抽出器が書いた具体的な理由(どのメソッドのどの呼出しの何が読めないか)をそのまま確認事項にする。
             #      理由が無い旧形式の確認項目だけ従来の文面にする。
@@ -932,7 +937,8 @@ def main():
     naming = ftp_naming(args.page, hashes) if draft["db_operations"] or uploads or unattached_uploads else {}
     services = called_services(draft["source_files"], args.page, hashes)
     sites = check_sites(draft["source_files"], services)
-    messages = alert_messages(draft["source_files"], args.page, hashes, sites)
+    unread = []
+    messages = alert_messages(draft["source_files"], args.page, hashes, sites, unread)
     project_config_bytes = args.project_config.read_bytes() if args.project_config else b"{}"
     project = json.loads(project_config_bytes)
     dictionary = project.get("maui_approved_names", {})
@@ -954,7 +960,10 @@ def main():
             or any(not isinstance(value, str) for value in approved["answers"].values())):
         raise ValueError("回答の形式または入力ハッシュが一致しない")
     review = Review(fingerprint, dictionary, approved["answers"])
-    add_prompt_messages(messages, draft.get("prompt_calls", []), paths, review)
+    # WHY: 確認項目の id に置き場の絶対パスを含めないよう、unread はファイル名を鍵にする
+    unread_paths = {Path(call["file"]).name: call["file"] for call in unread}
+    add_prompt_messages(messages, draft.get("prompt_calls", []) + [
+        {**call, "file": Path(call["file"]).name} for call in unread], {**paths, **unread_paths}, review)
     screen_name = plain_name(review.name("screen_name", Path(args.page).stem, title or view_model_title(args.page),
                                          {"src": ref(args.page, 1)}))
     texts = value_sources(args.page, draft["source_files"])

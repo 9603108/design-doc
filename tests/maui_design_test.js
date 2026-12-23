@@ -86,6 +86,26 @@ try {
         [['CatalogLoader.LoadAsync', 'download', ['EV01']]]);
     assert.deepEqual(synced.prompt_calls.map(call => [call.text, call.trigger_events]), [['取込が完了しました', ['EV01']]]);
     assert.equal(synced.events.find(event => event.event_code === 'EV01').classification, 'サーバー(ファイル連携)');
+    // 変数・補間・別クラスの関数の文言: 読めるものは6章の行、読めないものは確認項目になり、回答すれば行になる
+    const talk = path.join(temp, 'talk', 'ViewModels', 'TalkViewModel.cs');
+    fs.mkdirSync(path.dirname(talk), { recursive: true });
+    fs.writeFileSync(talk, 'public class TalkViewModel\n{\n    public async Task RunAsync()\n    {\n'
+        + '        await _dialog.ShowAlertAsync(string.Empty, error);\n'
+        + '        await _dialog.ShowAlertAsync(string.Empty, $"最初にマスタ({name})取込を行って下さい。");\n'
+        + '        await _dialog.ShowAlertAsync(\n            string.Empty,\n            Notice.FailedMessage(code));\n    }\n}\n');
+    const checked = JSON.parse(run('python3', ['-c', [
+        'import json,sys', 'sys.path.insert(0, sys.argv[1])', 'sys.dont_write_bytecode = True',
+        'from _maui_design_facts import alert_messages', 'from compose_maui_design import Review, add_prompt_messages',
+        'file, unread = sys.argv[2], []', 'rows = alert_messages([file], file, {}, (), unread)',
+        'calls = [dict(call, file="TalkViewModel.cs") for call in unread]',
+        'paths = {"TalkViewModel.cs": file}', 'first = Review("x", {}, {})',
+        'add_prompt_messages(list(rows), calls, paths, first)',
+        'answers = {key: "回答した文面" for key in first.questions}', 'answered = list(rows)',
+        'add_prompt_messages(answered, calls, paths, Review("x", {}, answers))',
+        'print(json.dumps([[r["message"] for r in rows], [u["line"] for u in unread], len(first.questions), [r["message"] for r in answered]]))',
+    ].join('\n'), scripts, talk], 0).stdout);
+    assert.deepEqual(checked, [['最初にマスタ({name})取込を行って下さい。'], [5, 7], 2,
+        ['最初にマスタ({name})取込を行って下さい。', '回答した文面']]);
     const output = path.join(temp, 'design');
     const batchStart = performance.now();
     const generation = run(process.execPath, [path.join(scripts, 'generate_design.js'), '--dir', views, '--all',
@@ -214,7 +234,7 @@ try {
     assert.equal(batchXml, xmlPart(generated(outputForPage, docx)));
     assert.match(batchXml, /商品情報・棚情報/);
     assert.match(batchXml, /初期表示後画面項目/);
-    assert.match(batchXml, /未確定の点/);
+    assert.doesNotMatch(batchXml, /未確定の点/);
     assert.doesNotMatch(batchXml, /SearchCommand|Current\.Tanaban1/);
     const prepXml = xmlPart(summary.results.find(result => path.parse(result.page).name === 'InquiryPrepPage').docx);
     assert.match(prepXml, /要求ファイル書込み・送信/);
