@@ -106,6 +106,40 @@ try {
     ].join('\n'), scripts, talk], 0).stdout);
     assert.deepEqual(checked, [['最初にマスタ({name})取込を行って下さい。'], [5, 7], 2,
         ['最初にマスタ({name})取込を行って下さい。', '回答した文面']]);
+    // 複数文面: 委譲先の拡張の foreach、検査結果の ErrorMessage、定数の連結が、1呼出しからすべて6章の行になる
+    const many = path.join(temp, 'many');
+    for (const [file, lines] of Object.entries({
+        'Services/IDialogService.cs': ['public interface IDialogService', '{', '    Task ShowAlertAsync(string title, string message);', '}'],
+        'Services/Msg.cs': ['public static class Msg', '{', '    public const string Login = "ログイン失敗";', '    public const string Send = "送信できません";',
+            '    public const string Applied = "取込みました";', '    public const string Retry = "再度実行してください";',
+            '    public static IReadOnlyList<string> For(int code) => code switch', '    {', '        1 => new[] { Login, Send },', '        _ => new[] { Send },', '    };', '}'],
+        'Services/A.cs': ['public static class A', '{', '    public static async Task ShowAsync(IDialogService dialog, int code)', '    {',
+            '        await dialog.ShowFailureAsync(code);', '    }', '}'],
+        'Services/Failures.cs': ['public static class Failures', '{', '    public static async Task ShowFailureAsync(this IDialogService dialog, int code)', '    {',
+            '        foreach (var m in Msg.For(code))', '        {', '            await dialog.ShowAlertAsync(string.Empty, m);', '        }', '    }', '}'],
+        'Services/Rules.cs': ['public static class Rules', '{', '    public const string NoDate = "日付を入力してください";', '    public const string Same = "同じ倉庫です";',
+            '    public static CheckResult Validate(string value)', '    {', '        if (value == "")', '        {', '            return new CheckResult(NoDate);', '        }', '',
+            '        return new CheckResult(Same);', '    }', '}'],
+        'ViewModels/ManyViewModel.cs': ['public class ManyViewModel', '{', '    private readonly IDialogService _dialog;', '',
+            '    public async Task RunAsync()', '    {', '        await A.ShowAsync(_dialog, 1);', '        var v = Rules.Validate(value);',
+            '        await _dialog.ShowAlertAsync(string.Empty, v.ErrorMessage!);', '        await _dialog.ShowAlertAsync(string.Empty, Msg.Applied + "\\n" + Msg.Retry);', '    }', '}'],
+        'Views/ManyPage.xaml': ['<ContentPage />'],
+    })) {
+        fs.mkdirSync(path.dirname(path.join(many, file)), { recursive: true });
+        fs.writeFileSync(path.join(many, file), lines.join('\n') + '\n');
+    }
+    const [texts, unreadLines] = JSON.parse(run('python3', ['-c', [
+        'import json,sys', 'sys.path.insert(0, sys.argv[1])', 'sys.dont_write_bytecode = True',
+        'from _maui_design_facts import alert_messages', 'from _maui_service_calls import prompt_calls',
+        'from compose_maui_design import Review, add_prompt_messages', 'from extract_maui_draft import load_cs_units',
+        'root, unread = sys.argv[2], []', 'file = root + "/ViewModels/ManyViewModel.cs"',
+        'rows = alert_messages([file], root + "/Views/ManyPage.xaml", {}, (), unread)',
+        'calls = [dict(c, file="ManyViewModel.cs") for c in prompt_calls(load_cs_units([file]), root + "/Services")]',
+        'add_prompt_messages(rows, calls, {"ManyViewModel.cs": file}, Review("x", {}, {}))',
+        'print(json.dumps([[r["message"] for r in rows], [u["line"] for u in unread]]))',
+    ].join('\n'), scripts, many], 0).stdout);
+    assert.deepEqual(texts.sort(), ['ログイン失敗', '送信できません', '日付を入力してください', '同じ倉庫です', '取込みました\n再度実行してください'].sort());
+    assert.deepEqual(unreadLines, []);
     const output = path.join(temp, 'design');
     const batchStart = performance.now();
     const generation = run(process.execPath, [path.join(scripts, 'generate_design.js'), '--dir', views, '--all',

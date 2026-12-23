@@ -300,12 +300,24 @@ def processing_facts(draft):
 def alert_messages(source_files, page, hashes, sites=(), unread=None):
     """Read the second argument of known dialog calls (literal, interpolated literal or constant).
 
+    リテラル・定数で読めない式は _maui_message_texts.message_texts で解き、出うる文面ごとに行を作る。
+
     sites は _maui_logic_facts.check_sites の結果。検査の箇所の文面も一覧に入れ、各 site に message を書き戻す。
     unread(list)を渡すと、文面が読めない呼出し(変数・関数の戻りなど)を {file, line, text: None} で足す。
     接続: compose_maui_design.py の main が呼ぶ。
     """
     # WHY: 循環 import を避けるため関数内で読む(_maui_service_calls は extract_maui_draft を読む)
-    from _maui_service_calls import _args, _mask
+    from _maui_service_calls import _args, _mask, _service_units, _span, _texts, _types
+    from _maui_message_texts import message_texts
+
+    class Consulted(dict):
+        """引いた型の宣言を覚える型の表。WHY: 文面を読んだサービスのファイルも hashes に入れるため。"""
+        used = set()
+
+        def get(self, key, default=None):
+            found = super().get(key, default)
+            self.used.update(d["unit"]["path"] for d in found or [])
+            return found
 
     csharp_string = CSHARP_STRING
     # WHY: 引数は改行・入れ子の括弧・補間を含むので、正規表現で切らず括弧の対応で切り出す
@@ -333,7 +345,28 @@ def alert_messages(source_files, page, hashes, sites=(), unread=None):
             calls.append((match[1], raw, source_file, line, None, end))
     calls += [("", site["raw"], site["file"], site["line"], site, site["line"]) for site in sites]
     missed = []
+    types, caller_units = None, {}
+
+    def resolved(raw, source_file, line):
+        """呼出しを含むメソッドを本文にして、式 raw から出うる文面の一覧を読む。"""
+        nonlocal types
+        if types is None:
+            types = Consulted(_types(_service_units(project / "Services")))
+        if source_file not in caller_units:
+            caller_units[source_file] = load_cs_units([Path(source_file)])[0]
+        unit = caller_units[source_file]
+        text = _texts(unit)[0]
+        around = [m for m in unit["methods"] if m["line"] <= line <= body_end(unit, m)]
+        body = _span(text, unit, max(around, key=lambda m: m["line"])) if around else text
+        Consulted.used.clear()
+        found = message_texts(raw, body, types, Path(source_file).stem.split(".")[0], text)
+        if found:
+            for path in Consulted.used:
+                hashes[str(Path(path).resolve())] = sha256(Path(path).read_bytes()).hexdigest()
+        return found
+
     for call, raw, source_file, line, site, end in calls:
+        expression, found = raw, None
         sources = ref(source_file, line)
         if re.fullmatch(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*", raw):
             owner, *_, field = raw.split(".") if "." in raw else ("", raw)
@@ -350,36 +383,42 @@ def alert_messages(source_files, page, hashes, sites=(), unread=None):
                 constant_text = data.decode("utf-8-sig")
                 constants = list(re.finditer(rf"\bconst\s+string\s+{re.escape(field)}\s*=\s*({csharp_string})\s*;",
                                              constant_text))
-            if len(constants) != 1:
-                missed.append((source_file, line, end, site))
-                continue
-            hashes[str(constant.resolve())] = sha256(data).hexdigest()
-            raw = constants[0][1]
-            sources += ref(constant, constant_text.count("\n", 0, constants[0].start()) + 1)
-        try:
-            # 補間文字列は {名前} を残した文面にする
-            message = json.loads(raw[1:] if raw.startswith('$"') else raw)
-        except json.JSONDecodeError:
+            if len(constants) == 1:
+                hashes[str(constant.resolve())] = sha256(data).hexdigest()
+                raw = constants[0][1]
+                sources += ref(constant, constant_text.count("\n", 0, constants[0].start()) + 1)
+            else:
+                found = resolved(expression, source_file, line)
+        if found is None:
+            try:
+                # 補間文字列は {名前} を残した文面にする
+                message = json.loads(raw[1:] if raw.startswith('$"') else raw)
+                found = [message] if message else []
+                if not message:
+                    continue
+            except json.JSONDecodeError:
+                found = resolved(expression, source_file, line)
+        if not found:
             missed.append((source_file, line, end, site))
             continue
-        if not message:
-            continue
-        # WHY: 失敗の文面・検査で止める文面は「情報」にしない(呼出しが共通の ShowAlertAsync でも文面と箇所で分ける)
-        if call == "ShowErrorAsync" or "失敗" in message:
-            severity = "error"
-        elif call == "ShowWarningAsync" or site or re.search(
-                r"誤り|ください|下さい|上回|異な|できません|存在しません|警告|注意|確認してください", message):
-            severity = "warning"
-        else:
-            severity = "info"
-        row = messages.setdefault(message, {"message": message, "severity": severity, "src": []})
-        if ("info", "warning", "error").index(severity) > ("info", "warning", "error").index(row["severity"]):
-            row["severity"] = severity
-        if call == "ShowConfirmAsync":
-            row["confirm"] = True
-        row["src"].extend(source for source in sources if source not in row["src"])
+        for message in found:
+            # WHY: 失敗の文面・検査で止める文面は「情報」にしない(呼出しが共通の ShowAlertAsync でも文面と箇所で分ける)
+            if call == "ShowErrorAsync" or "失敗" in message:
+                severity = "error"
+            elif call == "ShowWarningAsync" or site or re.search(
+                    r"誤り|ください|下さい|上回|異な|できません|存在しません|警告|注意|確認してください", message):
+                severity = "warning"
+            else:
+                severity = "info"
+            row = messages.setdefault(message, {"message": message, "severity": severity, "src": []})
+            if ("info", "warning", "error").index(severity) > ("info", "warning", "error").index(row["severity"]):
+                row["severity"] = severity
+            if call == "ShowConfirmAsync":
+                row["confirm"] = True
+            row["src"].extend(source for source in sources if source not in row["src"])
         if site is not None:
-            site["message"] = message
+            # 検査の行は1箇所1文面なので、最初の文面を持たせる
+            site["message"] = found[0]
     if unread is not None:
         for source_file, line, end, site in missed:
             # 検査の箇所が同じ呼出しの文面を持つときは、確認項目にしない

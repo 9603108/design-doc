@@ -5,6 +5,7 @@ WHY: 通信と確認メッセージは ViewModel に直接は書かれず Servic
 呼出先は extract_maui_draft の load_cs_units・find_methods・body_end・match_bracket。標準ライブラリのみ。
 型は正規表現で読む近似で、画面名・クラス名は決め打ちしない(IDialogService などの境界の型名だけを使う)。
 """
+import json
 import re
 from pathlib import Path
 
@@ -180,7 +181,11 @@ def _resolve(expr, env, types, cls, depth=0):
     expr = expr.strip()
     lit = re.fullmatch(r'@?"((?:\\.|""|[^"\\])*)"', expr)
     if lit:
-        return lit.group(1).replace('\\"', '"'), None
+        try:
+            # \n などの C# のエスケープは alert_messages と同じ形に戻す(同じ文面が2行に割れないように)
+            return json.loads(f'"{lit.group(1)}"'), None
+        except json.JSONDecodeError:
+            return lit.group(1).replace('\\"', '"'), None
     if depth > 6:
         return None, f"参照が深すぎて読めない: {expr}"
     if expr in env:
@@ -245,8 +250,11 @@ def prompt_calls(units, services_dir):
 
     戻り値: [{file, line, method, service("型.メソッド"), text, why, src}]。文面が読めなければ text は None で why に理由。
     中の Show*Async が複数あれば、呼出し位置ごとにその数だけ返す。拡張メソッド(this IDialogService)は
-    ダイアログのフィールドから呼ぶ形を拾う。
+    ダイアログのフィールドから呼ぶ形を拾う。中の呼出しが別の拡張メソッドなら、その中の呼出しまで展開する。
     """
+    # WHY: _maui_message_texts はこのモジュールを読むので、循環 import を避けて関数内で読む
+    from _maui_message_texts import message_texts
+
     service_units = _service_units(services_dir)
     types = _types(service_units)
     prompts = []
@@ -269,29 +277,46 @@ def prompt_calls(units, services_dir):
                     shows.append((s.group(1), _args(body, bcode, s.end() - 1)))
                 if shows:
                     local = {k: v for k, v in re.findall(r"\b(?:var|string)\s+(\w+)\s*=\s*([^;]+);", body)}
-                    prompts.append((cls, m["name"], params, "this " in params[dialog][0], shows, local))
+                    prompts.append((cls, m["name"], params, "this " in params[dialog][0], shows, local, body, text))
+    extensions = {p[1]: p for p in prompts if p[3]}
+
+    def expand(prompt, env, seen):
+        """prompt の中の呼出しを (呼出し名, 引数, scope, cls, body, source) に展開する。委譲先の拡張は中へ辿る。"""
+        cls, name, _, _, shows, local, body, source = prompt
+        for show, args in shows:
+            scope = dict(env)
+            scope.update({k: (v, env if v.strip() not in local else scope) for k, v in local.items()})
+            inner = extensions.get(show)
+            if _message_index(service_units, show) is None and inner and show not in seen:
+                passed = {n: (v, scope) for (_, n), v in zip(inner[2][1:], args)}
+                yield from expand(inner, passed, seen | {name})
+            else:
+                yield show, args, scope, cls, body, source
+
     out = []
     for u in units:
         text, code = _texts(u)
         dialogs = re.findall(rf"\b{DIALOG}\??\s+(\w+)", code)
-        for cls, name, params, extension, shows, local in prompts:
+        for prompt in prompts:
+            cls, name, params, extension = prompt[:4]
             heads = [(rf"(?<![\w.]){cls}\s*\.\s*{name}\s*\(", params)]
             if extension and dialogs:
                 heads.append((rf"(?<![\w.])(?:{'|'.join(dialogs)})\s*\.\s*{name}\s*\(", params[1:]))
             for pattern, names in heads:
                 for c in re.finditer(pattern, code):
                     env = {n: (v, {}) for (_, n), v in zip(names, _args(text, code, c.end() - 1))}
-                    for show, args in shows:
-                        scope = dict(env)
-                        scope.update({k: (v, env if v.strip() not in local else scope) for k, v in local.items()})
+                    for show, args, scope, owner, body, source in expand(prompt, env, set()):
                         i = _message_index(service_units, show)
                         if i is None or i >= len(args):
-                            value, why = None, f"{show} の message の引数が特定できない"
+                            values, why = [], f"{show} の message の引数が特定できない"
                         else:
-                            value, why = _resolve(args[i], scope, types, cls)
-                        rec = _record(u, _line_of(code, c.start()), f"{cls}.{name}")
-                        rec.update({"text": value, "why": why})
-                        # 別々の分岐が同じ文面を出すと同じ行が重なるので、1件にまとめる
-                        if rec not in out:
-                            out.append(rec)
+                            value, why = _resolve(args[i], scope, types, owner)
+                            # 1つに決まらない式(分岐・配列の foreach・連結)は、出うる文面を全部取る
+                            values = [value] if value is not None else message_texts(args[i], body, types, owner, source)
+                        for value in values or [None]:
+                            rec = _record(u, _line_of(code, c.start()), f"{cls}.{name}")
+                            rec.update({"text": value, "why": None if value is not None else why})
+                            # 別々の分岐が同じ文面を出すと同じ行が重なるので、1件にまとめる
+                            if rec not in out:
+                                out.append(rec)
     return sorted(out, key=lambda r: (r["file"], r["line"]))
