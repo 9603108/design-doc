@@ -4472,12 +4472,10 @@ function main() {
     })]
   });
 
-  // フッター: 左に生成日時、中央にページ番号
-  const generatedAtStr = formatGeneratedAt(meta.generated_at);
+  // フッター: 中央にページ番号
   const docFooter = new Footer({
     children: [new Paragraph({
       children: [
-        new TextRun({ text: `生成日時: ${generatedAtStr}`, font: FONT_BODY, size: SIZE_BODY }),
         new TextRun({ text: '\t', font: FONT_BODY, size: SIZE_BODY }),
         new TextRun({ children: [PageNumber.CURRENT], font: FONT_BODY, size: SIZE_BODY }),
         new TextRun({ text: ' / ', font: FONT_BODY, size: SIZE_BODY }),
@@ -4542,7 +4540,7 @@ function main() {
           margin: { top: MARGIN, right: MARGIN, bottom: MARGIN, left: MARGIN }
         }
       },
-      // MAUI はフッター(生成日時・ページ番号)とヘッダーを付ける(他の入力の出力は変えない)
+      // MAUI はフッター(ページ番号)とヘッダーを付ける(他の入力の出力は変えない)
       ...(meta.source_kind === 'maui' ? { headers: { default: docHeader }, footers: { default: docFooter } } : {}),
       children
     }]

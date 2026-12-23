@@ -148,7 +148,7 @@ try {
         const at = prepBody.indexOf(term);
         assert.equal(at, -1, term + ': ' + prepBody.slice(Math.max(0, at - 600), at + 50).replace(/<[^>]+>/g, ' '));
     }
-    assert.match(xmlPart(prepResult.docx, 'word/footer1.xml'), /生成日時: \d{4}\/\d{2}\/\d{2}/);
+    assert.doesNotMatch(xmlPart(prepResult.docx, 'word/footer1.xml'), /生成日時/);
     // 足した章と消した文言(設計書の構成の見直し)
     for (const heading of ['画面概要', '改訂履歴', '（未記入）', '7. 画面遷移・パラメーター', '8. 異常時動作',
         '共通部品: 別冊「共通部品一覧.docx」参照', 'F3 キー押下', '画面離脱操作']) {

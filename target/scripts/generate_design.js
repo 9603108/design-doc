@@ -5,6 +5,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { parseArgs } = require('node:util');
+const os = require('node:os');
+const { Worker, isMainThread, parentPort, workerData } = require('node:worker_threads');
 
 const scripts = __dirname;
 
@@ -231,7 +233,27 @@ function buildCommonParts(views, output, projectConfig) {
     return docx;
 }
 
-function main() {
+// WHY: 画面どうしは独立なので並列に作る。generate は spawnSync の連なりのため、画面ごとにスレッドへ載せる。結果は入力順。
+async function generateAll(pages, output, options) {
+    const results = [];
+    let next = 0;
+    const one = page => new Promise(resolve => {
+        const failed = error => resolve({ page, status: 'failed', error: error.message });
+        new Worker(__filename, { workerData: { page, output, options: { ...options } } })
+            .once('message', resolve).once('error', failed)
+            .once('exit', code => failed(new Error('生成スレッド終了コード ' + code)));
+    });
+    const lane = async () => {
+        while (next < pages.length) {
+            const index = next++;
+            results[index] = await one(pages[index]);
+        }
+    };
+    await Promise.all(Array.from({ length: Math.min(pages.length, os.availableParallelism()) }, lane));
+    return results;
+}
+
+async function main() {
     const { values } = parseArgs({
         options: {
             page: { type: 'string' },
@@ -269,7 +291,7 @@ function main() {
         values.config = fs.realpathSync(values.config);
         const config = json(values.config);
         const xaml = (config.source_files || []).filter(source => source.toLowerCase().endsWith('.xaml'));
-        const expand = source => source.replace(/^~(?=\/|$)/, require('node:os').homedir())
+        const expand = source => source.replace(/^~(?=\/|$)/, os.homedir())
             .replace(/\$\{(\w+)\}|\$(\w+)/g, (match, name, short) => process.env[name || short] ?? match);
         if (xaml.length !== 1 || fs.realpathSync(path.resolve(path.dirname(values.config), expand(xaml[0]))) !== pages[0]) {
             throw new Error('--config の XAML と --page が一致しません');
@@ -292,13 +314,7 @@ function main() {
         }
     }
     fs.mkdirSync(output, { recursive: true });
-    const results = pages.map(page => {
-        try {
-            return generate(page, output, values);
-        } catch (error) {
-            return { page, status: 'failed', error: error.message };
-        }
-    });
+    const results = await generateAll(pages, output, values);
     publish(results, output);
     const failed = results.filter(result => result.status === 'failed').length;
     const review = results.filter(result => result.status === 'review').length;
@@ -308,13 +324,19 @@ function main() {
     return failed ? 2 : review ? 1 : 0;
 }
 
-if (require.main === module) {
+if (!isMainThread && workerData?.page) {
     try {
-        process.exitCode = main();
+        parentPort.postMessage(generate(workerData.page, workerData.output, workerData.options));
     } catch (error) {
+        parentPort.postMessage({ page: workerData.page, status: 'failed', error: error.message });
+    }
+} else if (require.main === module) {
+    main().then(code => {
+        process.exitCode = code;
+    }, error => {
         console.error(error.message);
         process.exitCode = 2;
-    }
+    });
 }
 
 module.exports = { distinctLabels };
