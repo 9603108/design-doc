@@ -4449,16 +4449,6 @@ function main() {
   if (MAUI) children.push(...mauiSections.navigationAndErrors(data, mauiParts));
   // A2（2026-07-18）: 巻末 ID 索引。目次(TOC)が個別処理(h4/h5)を拾わない代わりに、
   // 全 ID をクリック1回で該当箇所へジャンプできる逆引き表として提供する。
-  if (meta.source_kind === 'maui') {
-    const pending = (data.maui_review && data.maui_review.pending) || [];
-    if (pending.length > 0) {
-      children.push(h2('未確定の点'));
-      // WHY: 確認項目の id(20桁のハッシュ)は読者に意味がないので表に出さない(unresolved.json に残る)。
-      //      compose_maui_design.py が項目番号と項目名つきの target・display を付ける。
-      const rows = pending.map(row => [row.target || '', row.display || row.question, mauiSourceNote(row.src)]);
-      children.push(buildTable(['項目・処理', '確認事項', '根拠'], rows, [3, 7, 6]));
-    }
-  }
   children.push(...sectionIdIndex(data));
 
   // ヘッダー/フッター
