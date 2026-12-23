@@ -3,12 +3,15 @@
 // Capture an isolated, reproducible measurement without changing the source scripts.
 const fs = require('node:fs');
 const path = require('node:path');
+const os = require('node:os');
 const crypto = require('node:crypto');
 const { spawnSync } = require('node:child_process');
 
 const root = path.resolve(__dirname, '..');
-const baselineDir = '/tmp/wf-scratch-r4d47deefb755c15f-t9-QK7Mw2';
-const scratch = fs.mkdtempSync(path.join(baselineDir, 'remeasure-'));
+// 引数で置き場を渡されたら出力を残す(maui_state_classify_test が読む)。無ければ一時置き場を作り、終了時に消す
+const kept = process.argv[2];
+const scratch = kept || fs.mkdtempSync(path.join(os.tmpdir(), 'maui-review-'));
+if (!kept) process.on('exit', () => fs.rmSync(scratch, { recursive: true, force: true }));
 const snapshot = path.join(scratch, 'snapshot');
 const scripts = path.join(snapshot, 'target/scripts');
 const output = path.join(scratch, 'measurement');
@@ -43,18 +46,9 @@ for (const entry of generation.results) {
     byScreen.push({ page: entry.page, status: entry.status, error: entry.error, questions: questions.length,
         extractorUnresolved: draft ? draft.unresolved.length : null, causes, unresolvedPath });
 }
-const report = { baseline: 'current isolated snapshot; historical state and plan-4 baseline unverified',
-    hashes, generationExit: result.status, screens: generation.screens, failed: generation.failed,
+const report = { hashes, generationExit: result.status, screens: generation.screens, failed: generation.failed,
     totalQuestions: byScreen.reduce((n, screen) => n + screen.questions, 0), totals, byScreen };
-const baseline = JSON.parse(fs.readFileSync(path.join(baselineDir, 'measurement-summary.json'), 'utf8'));
-const oldScreens = new Map(baseline.byScreen.map(screen => [screen.page, screen]));
-const delta = (before, after) => Object.fromEntries([...new Set([...Object.keys(before), ...Object.keys(after)])].sort().map(key => [key, (after[key] || 0) - (before[key] || 0)]));
-report.comparison = { baseline: path.join(baselineDir, 'measurement-summary.json'), totalDelta: report.totalQuestions - baseline.totalQuestions,
-    causes: delta(baseline.totals, report.totals), screens: byScreen.map(screen => { const old = oldScreens.get(screen.page);
-        if (!old) throw new Error('Screen missing from baseline: ' + screen.page);
-        return { page: screen.page, before: old.questions, after: screen.questions, delta: screen.questions - old.questions,
-            causes: delta(old.causes, screen.causes) }; }) };
-if (baseline.byScreen.length !== byScreen.length || Object.values(report.totals).reduce((a, b) => a + b, 0) !== report.totalQuestions) throw new Error('Counts do not reconcile');
+if (Object.values(report.totals).reduce((a, b) => a + b, 0) !== report.totalQuestions) throw new Error('Counts do not reconcile');
 fs.writeFileSync(path.join(scratch, 'measurement-summary.json'), JSON.stringify(report, null, 2) + '\n');
 console.log(JSON.stringify(report, null, 2));
 if (generation.screens !== 27 || generation.failed) process.exitCode = 1;

@@ -3,7 +3,13 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const assert = require('node:assert/strict');
-const base = '/tmp/wf-scratch-r4d47deefb755c15f-t9-QK7Mw2/remeasure-PAMEuK';
+const os = require('node:os');
+// 入力は maui_review_test に一時置き場へ作らせる(その出力の measurement-summary.json を読む)
+const base = fs.mkdtempSync(path.join(os.tmpdir(), 'maui-classify-'));
+process.on('exit', () => fs.rmSync(base, { recursive: true, force: true }));
+const measured = spawnSync(process.execPath, [path.join(__dirname, 'maui_review_test.js'), base],
+  { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 });
+assert.equal(measured.status, 0, measured.stderr);
 const summary = JSON.parse(fs.readFileSync(path.join(base, 'measurement-summary.json')));
 const python = String.raw`
 import sys,json,xml.parsers.expat
@@ -49,5 +55,6 @@ for (const screen of summary.byScreen) {
     }
   });
 }
-assert.deepEqual(totals, {'初期表示時の活性':583,'初期表示時の表示':586,'初期表示時の値':264});
+// 件数は入力のソースと抽出の改善で変わるので固定しない。計測の集計と、ここで分類した件数が合うことを見る
+for (const question of ['初期表示時の活性', '初期表示時の表示', '初期表示時の値']) assert.equal(totals[question], summary.totals[question], question);
 console.log(JSON.stringify({totals, indicators, examples}, null, 2));
