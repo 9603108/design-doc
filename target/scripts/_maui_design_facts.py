@@ -297,6 +297,16 @@ def processing_facts(draft):
     return implementations, by_name
 
 
+# WHY: 実行時の値は C# の変数名ではなく、読み手向けの全角括弧の表記で6章に出す
+HOLE_NAMES = {"code": "コード", "fileName": "ファイル名", "reason": "理由", "remotePath": "パス",
+              "missingMaster": "名称", "name": "名称"}
+
+
+def runtime_holes(message):
+    """文面に残る {変数名} を（…）に置き換える。alert_messages が呼ぶ。"""
+    return re.sub(r"\{([A-Za-z_][\w.]*)\}", lambda hole: f"（{HOLE_NAMES.get(hole[1], '値')}）", message)
+
+
 def alert_messages(source_files, page, hashes, sites=(), unread=None):
     """Read the second argument of known dialog calls (literal, interpolated literal or constant).
 
@@ -401,6 +411,7 @@ def alert_messages(source_files, page, hashes, sites=(), unread=None):
         if not found:
             missed.append((source_file, line, end, site))
             continue
+        found = list(dict.fromkeys(runtime_holes(message) for message in found))
         for message in found:
             # WHY: 失敗の文面・検査で止める文面は「情報」にしない(呼出しが共通の ShowAlertAsync でも文面と箇所で分ける)
             if call == "ShowErrorAsync" or "失敗" in message:

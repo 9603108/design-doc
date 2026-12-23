@@ -17,6 +17,9 @@ MAX_DEPTH = 6
 LITERAL_RE = re.compile(r'\$?@?\$?"(?:\\.|""|[^"\\])*"')
 CALL_RE = re.compile(r"(?:(\w+)\s*\.\s*)?(\w+)\s*\((.*)\)", re.S)
 RESULT_RE = re.compile(r"\bnew\s+\w*Result\s*\(")
+# WHY: 例外の内容は実行時の値なので、捨てずにこの表記で6章に残す
+EXCEPTION_TEXT = "（例外の内容）"
+EXCEPTION_RE = re.compile(r"\b(?:ex|e|exception|\w+Ex|\w+Exception)\s*[!?]?\.\s*(?:Message\b|ToString\(\))")
 
 
 def _unique(values):
@@ -116,11 +119,31 @@ def _result_messages(body, cls, ctx, depth, seen):
     for hit in RESULT_RE.finditer(code):
         for index, arg in enumerate(_args(body, code, hit.end() - 1)):
             named = re.match(r"(?:ErrorMessage|Message)\s*:\s*", arg)
-            if named or index == 0:
+            # WHY: CheckResult(IsValid, Messages.X, Field) のように文面が第1引数でない型がある
+            if named or index == 0 or re.fullmatch(r"(?:\w+\.)*Messages\.\w+", arg.strip()):
                 out += _resolve(arg[named.end():] if named else arg, body, cls, ctx, depth, seen)
     # 別のメソッドの戻りをそのまま返す場合は、その先の Result も読む
     for expr in _returns(body):
         call = CALL_RE.fullmatch(re.sub(r"^await\s+", "", expr))
+        if call:
+            out += _from_producer(call, cls, ctx, depth + 1, seen)
+        elif re.fullmatch(r"\w+", expr):
+            out += _from_variable(expr, body, code, cls, ctx, depth, seen)
+    return out
+
+
+def _from_variable(name, body, code, cls, ctx, depth, seen):
+    """return する変数の作り元(代入した呼出し、out var で受けた呼出し)の Result を辿る。_result_messages が呼ぶ。"""
+    out, calls = [], []
+    for hit in re.finditer(rf"(?<![\w.]){name}\s*=(?![=>])\s*(?:await\s+)?", code):
+        calls.append(CALL_RE.fullmatch(_until(body, hit.end(), ";")))
+    for hit in re.finditer(rf"\bout\s+(?:var|\w+)\s+{name}\b", code):
+        # out を受ける呼出しは、hit より前で開き、hit の後で閉じる最後の呼出し
+        for head in reversed(list(re.finditer(r"(?:(\w+)\s*\.\s*)?(\w+)\s*\(", code[:hit.start()]))):
+            if match_bracket(code, head.end() - 1) > hit.start():
+                calls.append(head)
+                break
+    for call in calls:
         if call:
             out += _from_producer(call, cls, ctx, depth + 1, seen)
     return out
@@ -193,6 +216,7 @@ def _resolve(expr, body, cls, ctx, depth, seen, pick=None):
     if LITERAL_RE.fullmatch(expr):
         text = _literal(expr)
         if expr.startswith("$"):
+            text = re.sub(r"\{\s*" + EXCEPTION_RE.pattern + r"\s*\}", EXCEPTION_TEXT, text)
             # 補間の穴が同じ型の定数なら値にする。実行時の値は {名前} を残す
             text = re.sub(r"\{(\w+)\}", lambda hole: _constant(cls, hole[1], ctx[0]) or hole[0], text)
         return _unique([text])
@@ -200,6 +224,8 @@ def _resolve(expr, body, cls, ctx, depth, seen, pick=None):
     if array:
         return _unique(t for item in _args(expr, _mask(expr, True), array.start(1)) for t in again(item))
     types = ctx[0]
+    if EXCEPTION_RE.fullmatch(expr):
+        return [EXCEPTION_TEXT]
     member = re.fullmatch(r"(\w+)\s*[!?]?\.\s*(\w*Message)", expr)
     if member and member[1] not in types:
         out = []
@@ -208,7 +234,8 @@ def _resolve(expr, body, cls, ctx, depth, seen, pick=None):
             if call:
                 out += _from_producer(call, cls, ctx, depth + 1, seen)
         return _unique(out)
-    name = re.fullmatch(r"(?:(\w+)\s*\.\s*)?(\w+)", expr)
+    # Rules.Messages.X のような修飾は、直前の型名と名前だけを見る
+    name = re.fullmatch(r"(?:(?:\w+\s*\.\s*)*(\w+)\s*\.\s*)?(\w+)", expr)
     if name:
         constant = _constant(name[1] or cls, name[2], types)
         if constant is not None:
@@ -217,6 +244,14 @@ def _resolve(expr, body, cls, ctx, depth, seen, pick=None):
             return []
         return _unique(_variable(name[2], body, cls, ctx, depth + 1, seen | {("var", name[2])}))
     call = CALL_RE.fullmatch(expr)
+    if call and call[1] == "string" and call[2] == "Format":
+        items = _args(expr, _mask(expr, True), expr.index("("))
+
+        def filled(hole):
+            value = items[int(hole[1]) + 1] if int(hole[1]) + 1 < len(items) else ""
+            return "（日付）" if "Date" in value else "（値）"
+
+        return _unique(re.sub(r"\{(\d+)[^{}]*\}", filled, t) for t in again(items[0], None)) if items else []
     if call:
         owner, method = call[1] or cls, call[2]
         if ("call", owner, method) in seen:

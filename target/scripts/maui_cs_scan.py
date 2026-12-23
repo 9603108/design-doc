@@ -87,7 +87,11 @@ def scan_file(path, rel):
         # WHY: 「await X(); // コメント」は ; で終わらず、宣言に見える。await を戻り値の型と読まない(本体の境界が切れて手順が落ちる)
         if (not line.endswith(";") or "=>" in line) and not re.match(r"(?:await|return|throw|yield|else)\b", line):
             m = METHOD_RE.match(line)
-            if m and m.group(1) not in NOT_METHOD:
+            # 名前の直前が , で <> が閉じていれば、複数行の呼出しの引数(「a, PanelEdits(x),」)なので宣言と数えない
+            # WHY: 数えると後続の行がその名前のメソッドに属し、本体の境界が切れる。Dictionary<string, int> は <> が開いたままなので残る
+            head = line[:m.start(1)].rstrip() if m else ''
+            argument = head.endswith(',') and head.count('<') <= head.count('>')
+            if m and not argument and m.group(1) not in NOT_METHOD:
                 result["methods"].append({"name": m.group(1), "class": current_class, "line": no})
 
         if current_class == PDA_CLASS:

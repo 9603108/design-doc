@@ -104,8 +104,8 @@ try {
         'add_prompt_messages(answered, calls, paths, Review("x", {}, answers))',
         'print(json.dumps([[r["message"] for r in rows], [u["line"] for u in unread], len(first.questions), [r["message"] for r in answered]]))',
     ].join('\n'), scripts, talk], 0).stdout);
-    assert.deepEqual(checked, [['最初にマスタ({name})取込を行って下さい。'], [5, 7], 2,
-        ['最初にマスタ({name})取込を行って下さい。', '回答した文面']]);
+    assert.deepEqual(checked, [['最初にマスタ(（名称）)取込を行って下さい。'], [5, 7], 2,
+        ['最初にマスタ(（名称）)取込を行って下さい。', '回答した文面']]);
     // 複数文面: 委譲先の拡張の foreach、検査結果の ErrorMessage、定数の連結が、1呼出しからすべて6章の行になる
     const many = path.join(temp, 'many');
     for (const [file, lines] of Object.entries({
@@ -140,6 +140,36 @@ try {
     ].join('\n'), scripts, many], 0).stdout);
     assert.deepEqual(texts.sort(), ['ログイン失敗', '送信できません', '日付を入力してください', '同じ倉庫です', '取込みました\n再度実行してください'].sort());
     assert.deepEqual(unreadLines, []);
+    // 変数・out 引数を return する検査、string.Format の定数、例外の内容も 6章の行になる
+    const chain = path.join(temp, 'chain');
+    for (const [file, lines] of Object.entries({
+        'Services/LotRules.cs': ['public static class LotRules', '{', '    public static class Messages', '    {',
+            '        public const string EnterQuantity = "数量を入力してください";', '        public const string BadInput = "入力に誤りがあります";',
+            '        public const string LastMoveFormat = "最終移動日{0}以前の日付です。よろしいですか？";', '    }', '',
+            '    public static LotResult CheckData(string value)', '    {', '        if (!TryRead(value, out var parseError))', '        {',
+            '            return parseError;', '        }', '        var row = CheckRow(value);', '        return row;', '    }', '',
+            '    private static LotResult CheckRow(string value)', '    {', '        return new LotResult(false, Messages.EnterQuantity, 1);', '    }', '',
+            '    private static bool TryRead(string value, out LotResult parseError)', '    {',
+            '        parseError = new LotResult(false, Messages.BadInput, 0);', '        return false;', '    }', '}'],
+        'ViewModels/LotViewModel.cs': ['public class LotViewModel', '{', '    public async Task RunAsync()', '    {',
+            '        var result = LotRules.CheckData(value);', '        await _dialog.ShowAlertAsync(string.Empty, result.Message!);',
+            '        var message = string.Format(LotRules.Messages.LastMoveFormat, _lastTransferDate);',
+            '        await _dialog.ShowAlertAsync(string.Empty, message);', '        try { Send(); }', '        catch (Exception ex)', '        {',
+            '            await _dialog.ShowAlertAsync(string.Empty, ex.Message);', '            await _dialog.ShowAlertAsync(string.Empty, ex.ToString());',
+            '        }', '    }', '}'],
+        'Views/LotPage.xaml': ['<ContentPage />'],
+    })) {
+        fs.mkdirSync(path.dirname(path.join(chain, file)), { recursive: true });
+        fs.writeFileSync(path.join(chain, file), lines.join('\n') + '\n');
+    }
+    const [chainTexts, chainUnread] = JSON.parse(run('python3', ['-c', [
+        'import json,sys', 'sys.path.insert(0, sys.argv[1])', 'sys.dont_write_bytecode = True',
+        'from _maui_design_facts import alert_messages', 'root, unread = sys.argv[2], []',
+        'rows = alert_messages([root + "/ViewModels/LotViewModel.cs"], root + "/Views/LotPage.xaml", {}, (), unread)',
+        'print(json.dumps([[r["message"] for r in rows], [u["line"] for u in unread]]))',
+    ].join('\n'), scripts, chain], 0).stdout);
+    assert.deepEqual(chainTexts.sort(), ['数量を入力してください', '入力に誤りがあります', '最終移動日（日付）以前の日付です。よろしいですか？', '（例外の内容）'].sort());
+    assert.deepEqual(chainUnread, []);
     const output = path.join(temp, 'design');
     const batchStart = performance.now();
     const generation = run(process.execPath, [path.join(scripts, 'generate_design.js'), '--dir', views, '--all',
