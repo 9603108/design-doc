@@ -2340,7 +2340,8 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
     const ep = bp.endpoint || {};
     if (ep.method === 'FTP' && bp.file_exchange) {
       const exchange = bp.file_exchange;
-      const rows = exchange.upload_only
+      // service は Services 経由の送受信(ファイル名をソースから読まないので 1 行だけ出し、要求・応答の組を作らない)
+      const rows = exchange.service ? [[exchange.service, '未確定']] : exchange.upload_only
         ? [[MAUI ? '結果ファイル書込み・送信' : '結果ファイルの書込み・送信', exchange.request || '未確定']]
         : [[MAUI ? '要求ファイル書込み・送信' : '要求ファイルの書込み・送信', exchange.request || '未確定'],
           [MAUI ? '応答ファイル取得' : '応答ファイルの取得', exchange.response || '未確定']];
@@ -3218,7 +3219,8 @@ function sectionMessages(messages, opts = {}) {
   //           中間 JSON 仕様 = 15_中間JSONスキーマ.md「messages[]」セクション
   //           validations[].message_id 等から参照される（参照側は v50.5 時点ではコード "MSG001" 形式の残存があり整合課題あり、Phase 2 で解消予定）
   const { prefix = '9', level = 'h2' } = opts;
-  if (!messages || messages.length === 0) return [];
+  // MAUI は章番号を固定するので、0 件でも章を出して「該当なし」と書く(他の章と同じ)
+  if (!messages || messages.length === 0) return opts.maui ? [h2(`${prefix}. メッセージ一覧`), p('（該当なし）')] : [];
   // v50.5: 新体系 message_id (MS#) を主 ID として表示。code (MSI/MSE 由来) は業務追跡用に併記。
   // WHY: エラー code は api_spec の error_code を message_id で結んだもの。結べないメッセージは空欄(推測で埋めない)
   const errorCodes = opts.errorCodeByMessageId || {}; // fallback-ok: 呼出元が渡さなければ全行を空欄で出す

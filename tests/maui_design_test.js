@@ -64,7 +64,28 @@ try {
         drafts.reduce((sum, draft) => sum + draft.unresolved.length, 0),
         drafts.filter(draft => draft.unresolved.length === 0).length,
     // 移動依頼準備(出庫)・棚卸準備は、F3 が補助の呼出し(コマンドを渡す形)で ViewModel の確定へ辿れるようになり、未解決が2件減った(22→20、未解決0の画面 24→26)
-    ], [27, 138, 20, 26]);
+    // マスタ取込の受信(Services 経由)は ServiceSettingsPage の操作。ViewModel を共有する SettingsPage では辿れない未解決になる
+    ], [27, 138, 21, 25]);
+
+    // 架空の画面: Services のクラス経由の受信と、共通 static クラス経由のメッセージを拾う(実ソースの名前に依存しないことの検査)
+    const fake = path.join(temp, 'fake');
+    for (const [file, text] of Object.entries({
+        'Views/SyncPage.xaml': '<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui" xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml" x:DataType="vm:SyncViewModel" xmlns:vm="clr-namespace:App.ViewModels">\n  <Button x:Name="SyncButton" Text="取込" Command="{Binding SyncCommand}" />\n</ContentPage>\n',
+        'ViewModels/SyncViewModel.cs': 'public partial class SyncViewModel\n{\n    private readonly CatalogLoader _loader;\n    private readonly IDialogService _dialog;\n\n    [RelayCommand]\n    private async Task SyncAsync()\n    {\n        await _loader.LoadAsync();\n        await Notices.DoneAsync(_dialog);\n    }\n}\n',
+        'Services/CatalogLoader.cs': 'public sealed class CatalogLoader\n{\n    private readonly IFtpTransport _transport;\n\n    public async Task LoadAsync()\n    {\n        await _transport.DownloadAsync("a", "b");\n    }\n}\n',
+        'Services/IDialogService.cs': 'public interface IDialogService\n{\n    Task ShowAlertAsync(string title, string message);\n}\n',
+        'Services/Notices.cs': 'public static class Notices\n{\n    public static async Task DoneAsync(IDialogService dialog)\n    {\n        await dialog.ShowAlertAsync(string.Empty, "取込が完了しました");\n    }\n}\n',
+    })) {
+        fs.mkdirSync(path.dirname(path.join(fake, file)), { recursive: true });
+        fs.writeFileSync(path.join(fake, file), text);
+    }
+    const fakeDraft = path.join(temp, 'fake.json');
+    run('python3', [extractor, '--page', path.join(fake, 'Views/SyncPage.xaml'), '--out', fakeDraft], 0);
+    const synced = json(fakeDraft);
+    assert.deepEqual(synced.service_transfers.map(call => [call.service, call.kind, call.trigger_events]),
+        [['CatalogLoader.LoadAsync', 'download', ['EV01']]]);
+    assert.deepEqual(synced.prompt_calls.map(call => [call.text, call.trigger_events]), [['取込が完了しました', ['EV01']]]);
+    assert.equal(synced.events.find(event => event.event_code === 'EV01').classification, 'サーバー(ファイル連携)');
     const output = path.join(temp, 'design');
     const batchStart = performance.now();
     const generation = run(process.execPath, [path.join(scripts, 'generate_design.js'), '--dir', views, '--all',
@@ -89,6 +110,11 @@ try {
         assert.match(log, /verify_docx_layout\.py/);
         const docx = result.docx;
         assert.ok(fs.statSync(docx).size > 0, feature);
+        // 章番号は 1 から欠番なく続く(中身の無い章も「該当なし」で出す)
+        const chapters = xmlPart(docx).split('</w:p>').filter(p => p.includes('w:pStyle w:val="Heading2"'))
+            .map(p => p.replace(/<[^>]+>/g, '').match(/^(\d+)\. /)).filter(Boolean).map(found => Number(found[1]));
+        assert.ok(chapters.length > 0, feature);
+        assert.deepEqual(chapters, chapters.map((_, index) => index + 1), feature);
         const mergedDocument = json(generatedFile(output, feature, 'intermediate', feature + '.json'));
         issueCounts.push(mergedDocument.maui_review.pending.length);
         const uploads = mergedDocument.backend_processes.filter(row => row.file_exchange.upload_only);

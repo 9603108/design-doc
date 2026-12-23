@@ -409,7 +409,57 @@ def exchange_rows(draft, source_paths, layout, review, naming, uploads, unattach
                                        "processing": [{"step_no": "ST1", "kind": "external", "description": name}],
                                        "error_patterns_none_reason": "ファイル連携: HTTP 状態コードなし",
                                        "src": sites}
+    # Services 経由の送受信は1呼出し1行。WHY: ViewModel に FTP 呼出が無いので db_operations(電文の交換)には現れない。
+    # ファイル名はソースから読んでいないので、推測せず確認項目にする。既存の連携番号を変えないよう最後に足す。
+    for call in draft.get("service_transfers", []):
+        if not call["trigger_events"]:
+            continue
+        index = len(api_spec) + 1
+        sites = ref(source_paths[call["file"]], call["line"])
+        label = {"download": "ファイル受信", "upload": "ファイル送信", "both": "ファイル送受信"}[call["kind"]]
+        name = review.name(f"AP{index}.name", None, "", {"src": sites, "code": call["service"]})
+        review.decide(f"AP{index}.file_name", "送受信するファイルの名前", {"src": sites})
+        endpoint = {"method": "FTP", "path": "", "action": f"service_transfer_{index}"}
+        none_reason = "応答項目なし(" + label + ")"
+        api_spec.append({"no": f"AP{index}", **endpoint, "name": name, "description": label, "src": sites,
+                         "request_params": [], "response_items": [], "response_to_screen_mapping": []})
+        db_operations.append({"id": f"DB{len(db_operations) + 1}",
+                              "operation_type": "WRITE" if call["kind"] == "upload" else "READ",
+                              "dataset_name": label, "src": sites,
+                              "api_endpoint": {"action": endpoint["action"], "trigger_events": call["trigger_events"]}})
+        backends[endpoint["action"]] = {"process_id": f"BE{index}", "name": name, "overview": label,
+                                        "endpoint": endpoint, "called_by_front": [], "src": sites,
+                                        "file_exchange": {"service": label, "src": sites},
+                                        "request_spec": {"params": []},
+                                        "response_spec": {"items": [], "none_reason": none_reason},
+                                        "processing": [{"step_no": "ST1", "kind": "external", "description": label}],
+                                        "error_patterns_none_reason": "ファイル連携: HTTP 状態コードなし"}
     return api_spec, db_operations, backends
+
+
+def add_prompt_messages(messages, prompts, source_paths, review):
+    """共通部品(ExitPrompt など)を通して出すメッセージを、6章の行(alert_messages と同じ形)に足す。
+
+    WHY: ViewModel に Show*Async が現れないので alert_messages が拾わない。文面が読めないものは確認項目にする。
+    接続: main() が alert_messages の直後に呼ぶ(下書きの prompt_calls)。
+    """
+    by_text = {row["message"]: row for row in messages}
+    for call in prompts:
+        sites = ref(source_paths[call["file"]], call["line"])
+        text = call["text"]
+        if not text:
+            review.decide(f"MS.{call['file']}.{call['line']}", "表示するメッセージの文面", {"src": sites})
+            continue
+        row = by_text.get(text)
+        if row is None:
+            severity = "error" if "失敗" in text or "エラー" in text else (
+                "warning" if re.search(r"てください|て下さい|できません", text) else "info")
+            prefix = {"error": "E", "warning": "W", "info": "I"}[severity]
+            number = f"MS{prefix}{len(messages) + 1:05d}"
+            row = by_text[text] = {"message": text, "severity": severity, "src": [],
+                                   "message_id": number, "code": number}
+            messages.append(row)
+        row["src"].extend(source for source in sites if source not in row["src"])
 
 
 def ftp_naming(page, hashes):
@@ -521,7 +571,8 @@ def process_rows(draft, implementation, layout, screen_name, apis, backends, rev
         overview = review.decide(front_id + ".overview", "この操作の処理の目的(30字以内)",
                                  {**evidence, "operation": "初期表示" if is_initial else f"{event['ui_label'] or action}の操作"}, limit=30)
         events.append({"event_code": code, "trigger": trigger, "action": action, "content": overview,
-                       "classification": "サーバー(ファイル連携)" if code in uploads else event["classification"],
+                       "classification": ("サーバー(ファイル連携)" if code in uploads or event.get("service_transfers")
+                                          else event["classification"]),
                        "location": location, "src": event_src})
         trigger_id = f"TR{i}"
         # WHY: §4 の表は、発生場所(location)の二つ目の領域名で領域ごとの表に振り分け、三つ目以降を「項目」列として出す。
@@ -903,6 +954,7 @@ def main():
             or any(not isinstance(value, str) for value in approved["answers"].values())):
         raise ValueError("回答の形式または入力ハッシュが一致しない")
     review = Review(fingerprint, dictionary, approved["answers"])
+    add_prompt_messages(messages, draft.get("prompt_calls", []), paths, review)
     screen_name = plain_name(review.name("screen_name", Path(args.page).stem, title or view_model_title(args.page),
                                          {"src": ref(args.page, 1)}))
     texts = value_sources(args.page, draft["source_files"])

@@ -940,6 +940,71 @@ def method_at(units, file, line):
     return ""
 
 
+def reached_spans(units, handler):
+    """ハンドラから MAX_DEPTH 段の呼び先までの、メソッドの (ファイル, 開始行, 終了行) の一覧。
+
+    WHY: flows_of は FTP 呼出が見つかった段で止まるので、Services 経由の呼出しを拾うには止めずに辿る。
+    コマンド名の参照(_viewModel.AppearingCommand.Execute)も呼び先にする(初期表示の経路はこの形)。
+    接続: attach_service_calls() が呼ぶ。
+    """
+    frontier = next((h for h in (find_methods(units, c) for c in method_candidates(handler)) if h), [])[:1]
+    spans, seen = [], set()
+    for _ in range(MAX_DEPTH + 1):
+        nxt = []
+        for unit, m in frontier:
+            if (unit["file"], m["line"]) in seen:
+                continue
+            seen.add((unit["file"], m["line"]))
+            end = body_end(unit, m)
+            spans.append((unit["file"], m["line"], end))
+            text = "\n".join(unit["lines"][m["line"] - 1:end])
+            for name in dict.fromkeys(re.findall(r"\b(\w+)\s*\(", text)):
+                if name != m["name"]:
+                    nxt += find_methods(units, name)
+            for command in dict.fromkeys(FORWARD_COMMAND_RE.findall(text)):
+                nxt += next((h for h in (find_methods(units, c) for c in method_candidates(command)) if h), [])
+        frontier = nxt
+    return spans
+
+
+def attach_service_calls(rows, xaml_files, units):
+    """Services 経由の送受信と共通部品のメッセージを、呼び出すイベントに結ぶ。
+
+    戻り値: (service_transfers, prompt_calls, unresolved)。各呼出しに trigger_events を付け、送受信がある行には
+    service_transfers を足す。接続: run_one() が build_rows() の後に呼ぶ。呼出先: _maui_service_calls。
+    """
+    services = Path(xaml_files[0]).parent.parent / "Services" if xaml_files else None
+    if not services or not services.is_dir():
+        return [], [], []
+    # WHY: _maui_service_calls はこのモジュールを読み込むので、ここで読み込む(循環を避ける)
+    from _maui_service_calls import prompt_calls, transfer_calls
+    # WHY: Services の変更で回答の入力ハッシュが変わらないようにする(service_files と同じ扱い)
+    token = _inputs.set(None)
+    try:
+        transfers, prompts = transfer_calls(units, services), prompt_calls(units, services)
+    finally:
+        _inputs.reset(token)
+    unresolved = []
+    for call in transfers + prompts:
+        call["trigger_events"] = []
+    for r in rows:
+        spans = reached_spans(units, r["handler"]) if r["handler"] else []
+        for call in transfers + prompts:
+            if any(f == call["file"] and a <= call["line"] <= b for f, a, b in spans):
+                call["trigger_events"].append(r["code"])
+        hits = [c for c in transfers if r["code"] in c["trigger_events"]]
+        if hits:
+            r["service_transfers"] = hits
+    # WHY: 終了確認のメッセージは「.」キーや端末の戻るボタン(イベントの行にしない操作)から出るので、
+    # 結べなくても正常。unresolved に出すのは送受信だけにし、メッセージは prompt_calls に残る。
+    for call in transfers:
+        if not call["trigger_events"]:
+            unresolved.append({"file": call["file"], "line": call["line"],
+                               "reason": (f"ソースで判断できなかった所: {call['service']} の呼出し(参照: {call['method']})が、"
+                                          f"画面のどの操作の呼出先からも{MAX_DEPTH}段までに辿れない")})
+    return transfers, prompts, unresolved
+
+
 def build_rows(screen, xaml_files, units):
     """EV00(初期表示)と項目ごとのイベントを作る。結べないものは unresolved に出し、events には入れない。
 
@@ -1055,9 +1120,11 @@ def assemble(screen_rows):
         # WHY: 出典は同じ行の source(file・line)から作る。line が無い行は出典を空のまま残す(推測で埋めない)
         # 呼出元: assemble() の events と event_processes の両方で使う。
         src = [{"file": r["file"], "line_start": r["line"], "line_end": r["line"]}] if r.get("line") else []
+        transfers = r.get("service_transfers")
         events.append({"event_code": r["code"], "trigger": r["trigger"], "action": r["action"], "content": "",
-                       "classification": "サーバー(ファイル連携)" if r["flows"] else "端末アプリ", "ui_label": r["ui_label"],
-                       "source": {"file": r["file"], "line": r["line"], "handler": r["handler"]}, "src": src})
+                       "classification": "サーバー(ファイル連携)" if r["flows"] or transfers else "端末アプリ", "ui_label": r["ui_label"],
+                       "source": {"file": r["file"], "line": r["line"], "handler": r["handler"]}, "src": src,
+                       **({"service_transfers": transfers} if transfers else {})})
         for c in r["flows"]:
             if c["flow"] is None:
                 continue
@@ -1193,8 +1260,12 @@ def run_one(screen, srcs, out_path, *, discover=False, config=None):
         xaml_files = [s for s in srcs if s.lower().endswith(".xaml")]
         units = load_cs_units([s for s in srcs if s.lower().endswith(".cs")])
         rows, unresolved = build_rows(screen, xaml_files, units)
+        transfers, prompts, service_unresolved = attach_service_calls(rows, xaml_files, units)
+        unresolved += service_unresolved
         out = assemble(rows)
         out["unresolved"] = unresolved
+        out["service_transfers"] = transfers
+        out["prompt_calls"] = prompts
         out["upload_files"] = upload_files(units)
         out["source_files"] = srcs
         out["related_files"] = service_files(srcs)
