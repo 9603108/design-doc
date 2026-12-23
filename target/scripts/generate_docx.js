@@ -2295,7 +2295,8 @@ function mauiSourceNote(refs = []) {
 
 function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
   const { prefix = '5.2' } = opts;
-  if (!backendProcesses || backendProcesses.length === 0) return [];
+  // MAUI は章番号を固定するので、0 件でも節を出して「該当なし」と書く
+  if (!backendProcesses || backendProcesses.length === 0) return MAUI ? [h3(`${prefix} サーバー連携処理`), p('（該当なし）')] : [];
   const blocks = [
     h3(`${prefix} ${MAUI ? 'サーバー連携処理' : 'バックエンド処理'}`),
     // v50.5: 旧形式 B001〜 ハードコードを id_scheme.json prefix 経由で動的化
