@@ -77,6 +77,19 @@ def _require_keys(node: dict, keys: tuple, where: str) -> None:
         sys.exit(1)
 
 
+def _fallback_keywords(entry: dict) -> list:
+    """area_keyword_fallback の1要素のキーワードを返す。
+
+    意味合い: keywords(配列)と keyword(1語。SKILL.md の例)の両方を受ける。どちらも無い設定は黙って飛ばさず止める。
+    接続情報: normalize_event と normalize_trigger_groups から呼ばれる。
+    """
+    if entry.get("keywords"):
+        return entry["keywords"]
+    if entry.get("keyword"):
+        return [entry["keyword"]]
+    raise SystemExit(f"ERROR: screen_config の area_keyword_fallback の要素に keywords も keyword もありません: {entry}")
+
+
 def build_authority(data):
     """画面用語の権威集合を返す: {area_name: area_dict}, {item_no: item_dict}, {item_name: item_dict}"""
     sl = data.get("screen_layout", {})
@@ -383,7 +396,7 @@ def normalize_event(ev: dict, areas_by_name: dict, items_by_no: dict, items_by_n
         # SystemExit するため、ここへ来た時点で get_screen_name(FEATURE_NAME) は必ず非空
         new_location = [get_screen_name(FEATURE_NAME)]
         area_keyword_map = [
-            (entry["keywords"], entry["area_name"])
+            (_fallback_keywords(entry), entry["area_name"])
             for entry in get_area_keyword_fallback(FEATURE_NAME)
         ]
         matched_area = None
@@ -492,7 +505,7 @@ def normalize_trigger_groups(data, areas_by_name, items_by_no, items_by_name):
                             # v51: area_keyword_fallback で最後の救済を試す
                             matched = None
                             for entry in get_area_keyword_fallback(FEATURE_NAME):
-                                kws = entry.get("keywords", [])
+                                kws = _fallback_keywords(entry)
                                 if any(kw in s for kw in kws):
                                     matched = entry.get("area_name")
                                     break
@@ -554,6 +567,18 @@ def selftest() -> int:
     if ev.get("area_ref") != area["area_no"]:
         ng += 1
         print(f"[NG] area_ref が付かない: {ev}", file=sys.stderr)
+    for entry in ({"keywords": ["帳票"]}, {"keyword": "帳票"}):
+        if _fallback_keywords(entry) != ["帳票"]:
+            ng += 1
+            print(f"[NG] area_keyword_fallback の読み方: {entry}", file=sys.stderr)
+    try:
+        _fallback_keywords({"area_name": "棚分析エリア"})
+        ng += 1
+        print("[NG] キーの無い要素で止まらない", file=sys.stderr)
+    except SystemExit as e:
+        if "keyword" not in str(e):
+            ng += 1
+            print(f"[NG] 止まる文にキー名が無い: {e}", file=sys.stderr)
     if ng:
         return 1
     print(f"[OK] normalize_screen_terminology selftest {len(cases)} 件")

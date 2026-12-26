@@ -394,10 +394,44 @@ def extract_logging_calls(file_path: Path, trigger_functions: list) -> list:
         # 関数名のドット表記（例: Xxx.recordBusinessAction）にも対応
         fn_escaped = re.escape(fn)
         pattern = re.compile(rf"\b{fn_escaped}\s*\(")
+        # WHY: 関数の定義の行(function 名(・def 名(・メソッド定義 名(引数) {)とコメントの行は呼出ではない
+        definition = re.compile(rf"^\s*(?:(?:export|default|async|static)\s+)*(?:(?:function\s*\*?|def)\s+{fn_escaped}\s*\(|{fn_escaped}\s*\((?:[^()]|\([^()]*\))*\)\s*\{{\s*$)")
+        comment = ("#",) if file_path.suffix == ".py" else ("//", "/*", "*")
         for m in pattern.finditer(text):
             line_no = text[:m.start()].count("\n") + 1
+            line = text[text.rfind("\n", 0, m.start()) + 1:].split("\n", 1)[0]
+            if line.lstrip().startswith(comment) or definition.match(line):
+                continue
             results.append({"function": fn, "file": str(file_path), "line_no": line_no})
     return results
+
+
+def logging_scan_files(files: list, obs_points: list, project_root: Path) -> list:
+    """観測点ログの呼出を探すファイル: files に、観測点(サブ観測を含む)の module_path の実在ファイルを重複なく足す。呼出元: main。"""
+    ops = [o for op in obs_points for o in [op] + (op.get("sub_observations") or [])]
+    extra = [project_root / o["module_path"] for o in ops if o.get("module_path")]
+    seen = {f.resolve() for f in files}
+    out = list(files)
+    for f in extra:
+        if f.is_file() and f.resolve() not in seen:
+            seen.add(f.resolve())
+            out.append(f)
+    return out
+
+
+def _selftest() -> int:
+    """観測点ログの抽出: 定義・コメントの行は数えず、module_path の部品の中の呼出は数える。"""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        mod = Path(tmp) / "c.js"
+        mod.write_text("// rec(a)\n * x.rec (b)\n    rec(a, b = {}) {\nfunction rec(a) {\n    this.rec(1);\n    rec(2, () => {\n", encoding="utf-8")
+        files = logging_scan_files([], [{"module_path": "c.js"}], Path(tmp))
+        got = [c["line_no"] for f in files for c in extract_logging_calls(f, ["rec"])]
+    if got != [5, 6]:
+        print(f"[selftest NG] 観測点の呼出の行が [5, 6] でない: {got}")
+        return 1
+    print("selftest OK")
+    return 0
 
 
 def main():
@@ -610,7 +644,8 @@ def main():
     expanded_fns = list(dict.fromkeys(expanded_fns))
 
     all_logging_calls = []
-    for f in (js_files + py_files):
+    # WHY: 観測点の関数は共通の部品(observation_points[].module_path)の中からも呼ばれる。source_files に載らない部品を走査に足す
+    for f in logging_scan_files(js_files + py_files, obs_points, project_root):
         all_logging_calls.extend(extract_logging_calls(f, expanded_fns))
     # logging_callsites を中間 JSON に格納（後段の検証が突合に使用）
     data["logging_callsites"] = [
@@ -645,4 +680,6 @@ def main():
 
 
 if __name__ == "__main__":
+    if "--selftest" in sys.argv:
+        sys.exit(_selftest())
     main()

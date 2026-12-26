@@ -256,6 +256,19 @@ def _build_shared_module_desc_map() -> dict:
     return desc_map
 
 
+def _rel_backend_path(raw: str, root) -> str:
+    """backend_files の path を文書に出せる形にする。
+
+    意味合い: ${HOME}・~・絶対パスは展開して project_root の配下なら相対パス、配下でなければファイル名だけにする
+              (_source_file_entries と同じ取り決め。個人の絶対パスを出さない)。相対パスはそのまま返す。
+    接続情報: upgrade_backend_files と main(共通モジュールの追加)が呼ぶ。
+    """
+    p = Path(os.path.expanduser(os.path.expandvars(raw)))
+    if not p.is_absolute():
+        return raw
+    return p.relative_to(root).as_posix() if root and p.is_relative_to(root) else p.name
+
+
 def upgrade_backend_files(old_backend: list) -> list:
     """backend_files を string[] から object[] に変換する。
 
@@ -264,9 +277,18 @@ def upgrade_backend_files(old_backend: list) -> list:
 
     v30: 共通モジュールの説明辞書は screen_config.json から動的構築（_build_shared_module_desc_map）。
     """
-    # 既に object[] になっている場合はそのまま返す（冪等性）
+    # 既に object[] になっている場合は path の絶対パスだけ直して返す（冪等性）
     if old_backend and isinstance(old_backend[0], dict):
-        return old_backend
+        root = _project_root()
+        fixed = []
+        for b in old_backend:
+            path = _rel_backend_path(b.get("path", ""), root)
+            entry = dict(b, path=path)
+            # 絶対パスの先頭が空で説明が欠けたまま保存された分を埋める
+            if entry.get("description") == "バックエンド関数: ":
+                entry["description"] = f"バックエンド関数: {path.split('/')[0]}"
+            fixed.append(entry)
+        return fixed
 
     descs = _build_shared_module_desc_map()
     # 2026-10-05 汎用化: 共通モジュール判定のパス断片の直書きを廃止し、設定から読む。
@@ -285,9 +307,14 @@ def upgrade_backend_files(old_backend: list) -> list:
     result = []
     root = _project_root()
     file_descs = get_file_descriptions(FEATURE_NAME)
-    for path in old_backend or []:
-        if not path:
+    for raw in old_backend or []:
+        if not raw:
             continue
+        path = _rel_backend_path(raw, root)
+        # 先頭の説明を読む実ファイル。配下でない絶対パスは path がファイル名だけになるので raw を展開して使う
+        full = Path(os.path.expanduser(os.path.expandvars(raw)))
+        if not full.is_absolute():
+            full = root / full if root is not None else None
         name = path.rsplit("/", 1)[-1]
         if any(p in path for p in shared_patterns):
             kind = "shared_module"
@@ -307,8 +334,8 @@ def upgrade_backend_files(old_backend: list) -> list:
         # screen_config.file_descriptions（ファイル名 → 説明。css/js 等の区分の下）があれば優先する。
         # 説明が空のままなら、ファイル先頭の説明（docstring・先頭コメント）を使う。入口ファイルは対象外。
         desc = next((d[name] for d in file_descs.values() if isinstance(d, dict) and name in d), "") or desc
-        if not desc and kind != "backend" and root is not None:
-            desc = _head_description(root / path)
+        if not desc and kind != "backend" and full is not None:
+            desc = _head_description(full)
         result.append({"path": path, "kind": kind, "description": desc})
 
     return result
@@ -495,7 +522,7 @@ def main():
     # 意味合い: 共通モジュール一覧のハードコードを廃止し、画面別 JSON（shared_modules）に外出し
     existing_paths = {b["path"] for b in new_backend}
     for m in get_shared_modules(FEATURE_NAME):
-        sm_path = m["path"]
+        sm_path = _rel_backend_path(m["path"], _project_root())
         if sm_path not in existing_paths:
             new_backend.append({
                 "path": sm_path,
@@ -540,10 +567,26 @@ def selftest() -> int:
     接続情報: `python3 extract_source_files.py --selftest` から呼ぶ。
     """
     import tempfile
-    global get_file_descriptions
-    saved = get_file_descriptions
+    global get_file_descriptions, get_shared_modules, load_project_config, get_backend_entry_patterns, _project_root
+    saved = (get_file_descriptions, get_shared_modules, load_project_config, get_backend_entry_patterns, _project_root)
     get_file_descriptions = lambda feature: {}
+    get_shared_modules = lambda feature: []
+    load_project_config = lambda feature: {}
+    get_backend_entry_patterns = lambda feature: ["handler"]
+    _project_root = lambda: Path.home() / "proj"
     try:
+        # 絶対パス・${HOME}・~ は project_root 配下なら相対、配下外はファイル名。相対はそのまま
+        inside = ["${HOME}/proj/a/handler.py", "~/proj/a/handler.py", str(Path.home() / "proj/a/handler.py"), "a/handler.py"]
+        for raw in inside:
+            for old in ([raw], [{"path": raw, "kind": "backend", "description": "バックエンド関数: "}]):
+                got = upgrade_backend_files(old)[0]
+                if (got["path"], got["description"]) != ("a/handler.py", "バックエンド関数: a"):
+                    print(f"[NG] selftest: {old} → {got}", file=sys.stderr)
+                    return 1
+        got = upgrade_backend_files(["/nowhere/x/db.py"])[0]["path"]
+        if got != "db.py":
+            print(f"[NG] selftest: 配下外の絶対パス → {got}", file=sys.stderr)
+            return 1
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "backend").mkdir()
@@ -598,7 +641,7 @@ def selftest() -> int:
             print("[OK] selftest: 画面の API の関数が使う名前の定義元だけ足す（db.py・unused_mod.py は足さない）")
             return 0
     finally:
-        get_file_descriptions = saved
+        get_file_descriptions, get_shared_modules, load_project_config, get_backend_entry_patterns, _project_root = saved
 
 
 if __name__ == "__main__":

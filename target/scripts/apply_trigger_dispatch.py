@@ -65,11 +65,17 @@ def strip_step_chunks(step_description: str, keywords: list) -> str:
 def find_trigger_for_event(trigger_groups: list, event_code: str, dispatch_conf: dict) -> tuple:
     """event_code に対応する trigger を trigger_groups から探す（v30 外部設定化、v42 で auto/external 対応 + 検索フィールド拡張）。
 
-    意味合い: 引数 dispatch_conf は screen_config.json の trigger_dispatch[event_code] 構造体で、
-              trigger_match_keyword フィールドに「照合用キーワード」、trigger_match_kind フィールドに
+    意味合い: trigger の event_code（migrate_v17_to_v18.py が書く。EV00 の自動トリガーも持つ）が一致するものを使う。
+              どの trigger にも event_code が無い中間 JSON だけ、下の照合語の部分一致に落とす。
+              引数 dispatch_conf は screen_config.json の trigger_dispatch[event_code] 構造体で、
+              trigger_match_keyword（任意）フィールドに「照合用キーワード」、trigger_match_kind フィールドに
               「対象とする trigger_group の kind」（既定: screen_operation、EV00 用は auto）を持つ。
               検索対象フィールドは location + action + description（業務語彙が入る任意フィールド）。
     """
+    pairs = [(g, t) for g in trigger_groups for t in g.get("triggers", []) or []]
+    if any(t.get("event_code") for _, t in pairs):
+        return next(((g, t) for g, t in pairs if t.get("event_code") == event_code), (None, None))
+
     kw = (dispatch_conf or {}).get("trigger_match_keyword")
     if not kw:
         return None, None
@@ -85,6 +91,19 @@ def find_trigger_for_event(trigger_groups: list, event_code: str, dispatch_conf:
             if any(isinstance(s, str) and kw in s for s in haystack):
                 return g, t
     return None, None
+
+
+def selftest():
+    """find_trigger_for_event の検査。呼出元: --selftest。"""
+    a = {"event_code": "EV00", "action": "初期表示"}
+    b = {"event_code": "EV01", "action": "検索"}
+    groups = [{"kind": "auto", "triggers": [a]}, {"kind": "screen_operation", "triggers": [b]}]
+    assert find_trigger_for_event(groups, "EV00", {})[1] is a
+    assert find_trigger_for_event(groups, "EV01", {"trigger_match_keyword": "初期"})[1] is b
+    assert find_trigger_for_event(groups, "EV09", {"trigger_match_keyword": "検索"}) == (None, None)
+    old = [{"kind": "screen_operation", "triggers": [{"action": "検索"}]}]
+    assert find_trigger_for_event(old, "EV01", {"trigger_match_keyword": "検索"})[1] is old[0]["triggers"][0]
+    print("[selftest OK] apply_trigger_dispatch.find_trigger_for_event")
 
 
 def main():
@@ -172,4 +191,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    selftest() if "--selftest" in sys.argv else main()

@@ -278,6 +278,90 @@ def selftest_backend_files_write_path() -> bool:
     return (len(write) == 1 and "h/writer.py" in write[0] and read == [] and len(unk) == 1 and "h/writer.py" in unk[0])
 
 
+_TX_SQL = ("BEGIN", "COMMIT", "ROLLBACK", "SET ", "SAVEPOINT", "RELEASE")
+
+
+def check_unwritten_db_ops(d) -> list:
+    """api_spec[].src(.py)の範囲の SQL 実行(execute・executemany・execute_values)のうち、呼出の行も SQL を組み立てる行も
+    db_operations[].src の行範囲に入らないものを指摘する。BEGIN・COMMIT・SET だけの文は対象外。
+    WHY: DB 操作の書き漏れは、書いた操作を照らすだけの検査では見つからない。SQL は変数に組み立ててから execute するので、第1引数の変数への代入の行も見る。"""
+    import ast
+    import os
+    main = d.get("main") or {}
+    root = Path(os.path.expanduser(os.path.expandvars((d.get("screen_config") or {}).get("project_root") or ".")))
+
+    def resolve(f):
+        p = Path(os.path.expanduser(os.path.expandvars(str(f))))
+        return (p if p.is_absolute() else root / p).resolve()
+
+    def rows(entry):
+        for s in entry.get("src") or []:
+            if isinstance(s, dict) and s.get("file") and s.get("line_start"):
+                yield resolve(s["file"]), s["line_start"], s.get("line_end") or s["line_start"]
+
+    covered = [r for op in main.get("db_operations") or [] for r in rows(op)]
+    out, seen, trees = [], set(), {}
+    for api in main.get("api_spec") or []:
+        for f, a, b in rows(api):
+            if f.suffix != ".py" or not f.is_file():
+                continue
+            if f not in trees:
+                try:
+                    trees[f] = ast.parse(f.read_text(encoding="utf-8", errors="ignore"))
+                except SyntaxError:
+                    trees[f] = None
+            if trees[f] is None:
+                continue
+            funcs = [n for n in ast.walk(trees[f]) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+            for call in ast.walk(trees[f]):
+                if not isinstance(call, ast.Call) or not a <= call.lineno <= b or (f, call.lineno) in seen:
+                    continue
+                name = getattr(call.func, "attr", None) or getattr(call.func, "id", None)
+                if name not in ("execute", "executemany", "execute_values"):
+                    continue
+                i = 1 if name == "execute_values" else 0
+                if len(call.args) <= i:
+                    continue
+                sql = call.args[i]
+                spans, parts = [(call.lineno, call.end_lineno)], [sql]
+                if isinstance(sql, ast.Name):
+                    # 呼出を囲む関数の中で、同じ名前への代入(呼出より前)
+                    scope = max((n for n in funcs if n.lineno <= call.lineno <= n.end_lineno), key=lambda n: n.lineno, default=trees[f])
+                    parts = []
+                    for n in ast.walk(scope):
+                        targets = n.targets if isinstance(n, ast.Assign) else [n.target] if isinstance(n, (ast.AugAssign, ast.AnnAssign)) else []
+                        if n.__dict__.get("value") is not None and n.lineno < call.lineno and any(isinstance(t, ast.Name) and t.id == sql.id for t in targets):
+                            spans.append((n.lineno, n.end_lineno))
+                            parts.append(n.value)
+                text = " ".join(c.value for p in parts for c in ast.walk(p) if isinstance(c, ast.Constant) and isinstance(c.value, str)).strip().upper()
+                if text.startswith(_TX_SQL):
+                    continue
+                if any(cf == f and x <= cb and ca <= y for x, y in spans for cf, ca, cb in covered):
+                    continue
+                seen.add((f, call.lineno))
+                out.append(_vs_common.warn(
+                    "DB操作の書き漏れ", f"{f.name}:{call.lineno}",
+                    f"action {api.get('action')} の SQL 実行がどの db_operations[].src にも入らない(書き漏れの候補)。差し戻し先 H2"))
+    return out
+
+
+def selftest_unwritten_db_ops() -> bool:
+    """当たり: 組み立ててから execute する SELECT で db_operations が無いを1件。外れ: 代入の行が入る操作・BEGIN・SET。"""
+    import tempfile
+    body = ("def api(cur, x):\n    cur.execute('BEGIN')\n    cur.execute('SET x = 1')\n"
+            "    sql = 'SELECT 1'\n    sql += ' FROM a'\n    y = 1\n    cur.execute(sql, (x,))\n")
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "q.py").write_text(body, encoding="utf-8")
+        src = lambda a, b: [{"file": "q.py", "line_start": a, "line_end": b}]
+        d = {"main": {"api_spec": [{"action": "a", "src": src(1, 7)}], "db_operations": []}, "screen_config": {"project_root": tmp}}
+        hit = check_unwritten_db_ops(d)
+        d["main"]["db_operations"] = [{"src": src(4, 4)}]
+        miss = check_unwritten_db_ops(d)
+    return len(hit) == 1 and "q.py:7" in hit[0] and miss == []
+
+
+CHECKS.append(check_unwritten_db_ops)
+SELFTESTS.append(selftest_unwritten_db_ops)
 CHECKS.append(check_backend_files)
 SELFTESTS.append(selftest_check_backend_files)
 SELFTESTS.append(selftest_backend_files_write_path)

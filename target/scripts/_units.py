@@ -971,8 +971,14 @@ def check_refs(spec, composed):
             for c in (api.get("trigger_events") or []) + ([api["trigger_event"]] if api.get("trigger_event") else []):
                 if c not in events:
                     problems.append(f"[参照] db_operations[{op.get('id')}].api_endpoint: {c} が events に無い → 差し戻し先 {back('db_operations[].api_endpoint')}")
+    if "api_spec" in composed and "db_operations" in composed:
+        problems += _check_action_events(composed, back)
     for api in composed.get("api_spec") or []:
         a = api.get("action")
+        # 後段の migrate_v17_to_v18.build_backend_processes は各要素を辞書として読むので、ここで形を止める
+        for c in api.get("related_cache_operations") or []:
+            if not isinstance(c, dict) or not all(c.get(k) for k in ("operation", "key_pattern", "purpose")):
+                problems.append(f"[形] api_spec[{a}].related_cache_operations: {{operation, key_pattern, purpose}} の辞書で書く({c}) → 差し戻し先 {back('api_spec[].related_cache_operations')}")
         if "db_operations" in composed:
             for r in api.get("related_db_operations") or []:
                 if r not in op_ids:
@@ -992,6 +998,65 @@ def check_refs(spec, composed):
             if v.get("message_id") and v.get("message_id") not in msgs:
                 problems.append(f"[参照] validations_frontend[{v.get('no')}]: {v.get('message_id')} が messages_backend に無い → 差し戻し先 {back('validations_frontend')}")
     return problems
+
+
+def _check_action_events(composed, back):
+    """event_processes の details に名前で書いた action の呼出と、db_operations の発火イベントの食い違いを返す。
+    呼出元: check_refs。呼出の行は、呼出の語(呼出・API・リクエスト)があり action 名が単独の語で書いてある行。
+    初期表示(EV00 と action が「初期表示」のイベント)は除く。発火イベントが1つも無い action は見ない(React の画面は後で apply_react_draft.py が入れる)。
+    details をまだ持たないイベントは「発火イベントにだけある」と言わない(単位が未着のときに誤って戻さないため)。"""
+    apis = {a["action"]: a for a in composed.get("api_spec") or [] if isinstance(a, dict) and a.get("action")}
+    init = {"EV00"} | {e.get("event_code") for e in composed.get("events") or [] if isinstance(e, dict) and e.get("action") == "初期表示"}
+    calls, written = {}, set()  # イベント → 呼ぶ action の集合 / details を持つイベント
+    for ep in composed.get("event_processes") or []:
+        code = ep.get("event_code")
+        if code in init or not ep.get("details"):
+            continue
+        written.add(code)
+        for line in ep["details"]:
+            if isinstance(line, str) and re.search("呼出|呼び出|API|リクエスト", line):
+                calls.setdefault(code, set()).update(
+                    a for a in apis if re.search(rf"(?<![A-Za-z0-9_]){re.escape(a)}(?![A-Za-z0-9_])", line))
+    fired = {}  # action → {イベント → db_operations の id の集合}
+    for op in composed.get("db_operations") or []:
+        api = op.get("api_endpoint") if isinstance(op, dict) else None
+        if not isinstance(api, dict) or not isinstance(api.get("trigger_events") or [], list):
+            continue
+        for c in list(api.get("trigger_events") or []) + [api.get("trigger_event")]:
+            if c:
+                fired.setdefault(api.get("action"), {}).setdefault(c, set()).add(op.get("id"))
+    problems = []
+    for a, events in fired.items():
+        if a not in apis:
+            continue
+        for c in sorted(written):
+            if a in calls.get(c, ()) and c not in events:
+                problems.append(f"[参照] event_processes[{c}].details は {a} を呼ぶが、その db_operations の trigger_events に {c} が無い → 差し戻し先 {back('db_operations[].api_endpoint')}")
+            elif c in events and a not in calls.get(c, ()):
+                related = {r for b in calls.get(c, ()) for r in apis[b].get("related_db_operations") or []}
+                if events[c] - related:
+                    problems.append(f"[参照] db_operations の {a} の trigger_events に {c} があるが、event_processes[{c}].details が {a} を呼んでいない → 差し戻し先 {back('event_processes[].details')}")
+    return problems
+
+
+def _selftest_refs():
+    """check_refs の related_cache_operations の形と、details の呼出と trigger_events の一致の検査。"""
+    def run(details, events, related_b=(), cache=()):
+        composed = {"event_processes": [{"event_code": "EV01", "details": details}],
+                    "api_spec": [{"action": "save", "related_db_operations": ["DB1"], "related_cache_operations": list(cache)},
+                                 {"action": "load", "related_db_operations": list(related_b)}],
+                    "db_operations": [{"id": "DB1", "api_endpoint": {"action": "save", "trigger_events": events}}]}
+        return check_refs({"units": {}, "creators": {}}, composed)
+
+    assert run(["・save をリクエストする"], ["EV01", "EV00"]) == []
+    assert len(run(["・save をリクエストする"], ["EV02"])) == 1
+    assert len(run(["・load をリクエストする"], ["EV01"])) == 1
+    assert run(["・load をリクエストする"], ["EV01"], related_b=["DB1"]) == []
+    assert run(["・load をリクエストする"], []) == []
+    ok = {"operation": "SET", "key_pattern": "k", "purpose": "p"}
+    out = run([], [], cache=[ok, "x", {"operation": "SET"}])
+    assert len(out) == 2 and all(p.startswith("[形]") for p in out), out
+    print("[selftest OK] _units.check_refs (cache の形・呼出と trigger_events)")
 
 
 def check_all(spec, frags, only=None):
@@ -1289,3 +1354,4 @@ if __name__ == "__main__":
     _selftest_calc_src()
     _selftest_db_op_ids()
     _selftest_message_text()
+    _selftest_refs()

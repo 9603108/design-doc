@@ -57,6 +57,9 @@ ACTION_PATTERNS = [
     # WHY: 上下スワイプの動詞句が表に無いと action が空になり『を上スワイプする』が location に残る。extract_maui_draft.py の下書きの動作語『スワイプ(上)』『スワイプ(下)』と揃える。
     (r'を?上スワイプする$', 'スワイプ(上)'),
     (r'を?下スワイプする$', 'スワイプ(下)'),
+    # WHY: 利用者の操作ではなく外からの出来事。SCREEN_ACTIONS に入れないことで画面操作以外に分類する。
+    (r'(を?受信する|の?受信時)$', '受信'),
+    (r'([がを]?切断される|を?切断する)$', '切断'),
 ]
 
 
@@ -89,7 +92,7 @@ SCREEN_ACTIONS = {
     'スワイプ(上)', 'スワイプ(下)',
 }
 INTERNAL_ACTIONS = {
-    '実行', '受信', '更新', '呼出', '送信', 'サブミット', '削除',
+    '実行', '受信', '切断', '更新', '呼出', '送信', 'サブミット', '削除',
 }
 INTERNAL_LOC_HINTS = ['DevTools', 'コンソール', '通知', '自動', 'WebSocket', '裏側', '内部', 'ブラウザ']
 
@@ -355,6 +358,11 @@ def selftest() -> int:
         assert r["action"] == "スワイプ(上)" and r["location"][-1] == "上スワイプ", r
         r = parse_trigger("サンプル画面の一覧の下スワイプを下スワイプする。")
         assert r["action"] == "スワイプ(下)" and r["location"][-1] == "下スワイプ", r
+        for trig, act in (("サンプル画面の通知を受信する。", "受信"), ("サンプル画面の通知の受信時。", "受信"),
+                          ("サンプル画面の接続が切断される。", "切断"), ("サンプル画面の接続を切断する。", "切断")):
+            r = parse_trigger(trig)
+            assert r["action"] == act and r["location"][-1] in ("通知", "接続"), r
+            assert classify_source_kind(r["action"], r["location"], trigger=trig) != "screen", r
         assert fill_action("", "EV01", {"EV01": "クリック"}) == "クリック"
         assert fill_action("押下", "EV01", {"EV01": "クリック"}) == "押下"
         assert fill_action("", "EV09", {"EV01": "クリック"}) == ""

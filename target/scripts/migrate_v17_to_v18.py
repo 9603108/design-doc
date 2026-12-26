@@ -121,6 +121,8 @@ def build_trigger_groups(events: list, event_to_front_id: dict, default_screen_n
             calls.append(event_to_front_id[ev_code])
 
         grouped[key].append({
+            # event_code は apply_trigger_dispatch.py が trigger を引くキー。後段の migrate_v49_event_unify.py が event_ref へ変えるので最終形には残らない
+            **({"event_code": ev_code} if ev_code else {}),
             "trigger_no": len(grouped[key]) + 1,
             "location": ev.get("location", []) or [],
             "action": ev.get("action", ""),
@@ -249,11 +251,12 @@ def build_front_processes(event_processes: list, events: list, initialization: d
                 "validation_refs": [],
                 "calculation_refs": [],
                 "common_logic_refs": [],
-                "parameter_refs": []
+                "parameter_refs": [],
+                **({"src": ip["src"]} if ip.get("src") else {})  # 設定に書いた出典はその処理のもの
             })
         # A3: EV00 が呼ぶ最初の初期処理にだけ、EV00 の出典(初期表示の useEffect)を付ける。他の初期処理(URL パラメータ別)は根拠の行が別なので付けない
         first = next((fp for fp in front_processes if fp["process_id"] == init_procs[0].get("process_id")), None)
-        if first and ev00_src:
+        if first and ev00_src and not first.get("src"):
             first["src"] = ev00_src
         # EV00 → 最初の初期処理（既定: F001、新規モード）に紐付ける
         # ※ trigger_dispatch.EV00 が apply_trigger_dispatch.py で URL パラメータ別に分岐させる
@@ -1069,8 +1072,11 @@ def fill_event_backend_calls(front_processes: list, event_to_front_id: dict, db_
     - 対象は kind == "backend_call" で backend_call が未設定の step だけ（既にある値は上書きしない）。
     - trigger_event が "EV00" のものは扱わない（初期処理は設定の記述をそのまま使う）。trigger_events の各要素も同じ。
     - 呼出元イベントは trigger_event と trigger_events の和。同じイベントに同じ B### は1回だけ入れる。
-    - 同じイベントに複数の action があれば、db_operations の出現順（同じ action は1回）で
-      backend_call の step へ前から割り当てる。step が足りなければ余りは補わず、action が足りなければ残りの step は空のまま。
+    - step の文に action 名（api_spec の action）が単独の語（前後が英数字と _ でない）で書いてあれば、その名前の B### を入れる。
+      そのイベントが trigger_events に無くても名前を優先する。1行に複数あれば最初に現れる名前（行頭の「<action> をリクエスト」が先に当たる）。
+    - action 名の無い文（業務の文）の step にだけ、db_operations の出現順（同じ action は1回）で、名前で使った id を除いた残りを
+      前から割り当てる。step が足りなければ余りは補わず、action が足りなければ残りの step は空のまま。
+    - area が「初期処理」の処理は扱わない（設定の記述をそのまま使う）。
     - api_endpoint が無い・null・action が api_spec に無い db_operations は何もしない。
     接続情報:
     - 呼出元: main（build_backend_processes の後、link_backend_to_front の前）。
@@ -1082,9 +1088,9 @@ def fill_event_backend_calls(front_processes: list, event_to_front_id: dict, db_
             migrate_v48_to_v49.py は backend_call の step の backend_id を見て、その直後に response_mapping の step を挿入する。
     返り値: 補った step の数。
     """
-    # 注: step と action の対応は「出現順」で決める単純な割当。kind は _guess_step_kind の語による推定なので、
+    # 注: action 名の無い step と action の対応は「出現順」で決める単純な割当。kind は _guess_step_kind の語による推定なので、
     #     API を呼ばない step が backend_call と推定された場合は順番がずれる。
-    #     ずれが問題になったら、event_processes[].details の書き方（API を呼ぶ行だけに呼出の語を書く）で合わせる。
+    #     ずれが問題になったら、event_processes[].details に action 名を書く。
     ids_by_front = {}  # F### → [B###, ...]（db_operations の出現順、重複なし）
     for op in db_operations:
         ep = op.get("api_endpoint") or {}
@@ -1106,15 +1112,26 @@ def fill_event_backend_calls(front_processes: list, event_to_front_id: dict, db_
             if api_to_id[action] not in ids:
                 ids.append(api_to_id[action])
 
+    # 長い名前を先に並べる(同じ位置で短い名前に取られないため)。英数字と _ の境界で get が get_x の一部に当たらないようにする
+    names = "|".join(re.escape(a) for a in sorted(api_to_id, key=len, reverse=True) if a)
+    named = re.compile(rf"(?<![A-Za-z0-9_])({names})(?![A-Za-z0-9_])") if names else None
+
     filled = 0
     for fp in front_processes:
-        ids = iter(ids_by_front.get(fp.get("process_id"), []))
+        if fp.get("area") == "初期処理":
+            continue
+        by_name, unnamed = [], []
         for st in fp.get("steps", []) or []:
             if st.get("kind") != "backend_call" or st.get("backend_call"):
                 continue
-            bid = next(ids, None)
-            if bid is None:
-                break
+            m = named.search(st.get("description") or "") if named else None
+            if m:
+                by_name.append((st, api_to_id[m.group(1)]))
+            else:
+                unnamed.append(st)
+        used = {bid for _, bid in by_name}
+        rest = [bid for bid in ids_by_front.get(fp.get("process_id"), []) if bid not in used]
+        for st, bid in by_name + list(zip(unnamed, rest)):
             st["backend_call"] = {"backend_id": bid}
             filled += 1
     return filled
@@ -1300,6 +1317,35 @@ def selftest() -> int:
     assert _guess_step_kind("二重引用符は2つ重ねる") == "file_output"
     assert _guess_step_kind("文字コードは UTF-8 BOM 付きにする") == "file_output"
     assert _guess_step_kind("Blob を作ってダウンロードする") == "file_output"
+
+    # backend_id は文の action 名で決め、名前の無い step は残りを出現順に割り当てる(React の下書きの行「・<action> をリクエストする」も同じ)
+    ops = [{"api_endpoint": {"action": a, "trigger_events": ["EV05"]}} for a in ("get", "search", "delete")]
+    ids = {"get": "B001", "search": "B002", "delete": "B003", "get_x": "B004"}
+
+    def fill(*texts):
+        fps = [{"process_id": "F002", "steps": [{"kind": "backend_call", "description": t} for t in texts]}]
+        fill_event_backend_calls(fps, {"EV05": "F002"}, ops, ids)
+        return [s.get("backend_call", {}).get("backend_id") for s in fps[0]["steps"]]
+
+    assert fill("delete をリクエストする", "search をリクエストする") == ["B003", "B002"]
+    assert fill("・delete をリクエストする", "・search をリクエストする") == ["B003", "B002"]
+    assert fill("一覧を取り直す API を呼び出す", "get をリクエストする") == ["B002", "B001"]
+    assert fill("get_x をリクエストする") == ["B004"]  # trigger_events に無くても名前を優先し、get に当てない
+
+    # trigger に event_code を持たせる / initial_processes の src を front_processes へ写す(EV00 の src は src の無い最初の初期処理だけ)
+    tg = build_trigger_groups([{"event_code": "EV00"}], {"EV00": "F001"})
+    assert tg[0]["triggers"][0]["event_code"] == "EV00", tg
+    stubs = {"get_process_overview_overrides": lambda f: {}, "_csv_trigger_codes": lambda: frozenset(),
+             "_step_facts": lambda: ({}, {}), "_fetch_mode": lambda: None, "_ev00_failure_effects": lambda: []}
+    saved = {k: globals()[k] for k in list(stubs) + ["get_initial_processes"]}
+    try:
+        globals().update(stubs)
+        for own, want in (([], [["e"], ["b"]]), (["a"], [["a"], ["b"]])):
+            globals()["get_initial_processes"] = lambda f, own=own: [{"process_id": "F001", "src": own}, {"process_id": "F001-B", "src": ["b"]}]
+            fps, _ = build_front_processes([], [{"event_code": "EV00", "src": ["e"]}], {})
+            assert [f.get("src") for f in fps] == want, fps
+    finally:
+        globals().update(saved)
 
     # B9 a: build_backend_processes が db_op_detail に ctes・subqueries を渡す
     bps, _ids = build_backend_processes(

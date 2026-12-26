@@ -49,7 +49,8 @@ from _config_loader import (
 #           どちらも無ければ _config_loader 側が SystemExit("feature_name 未指定: ...") で止める。
 # 接続情報: INTERMEDIATE_JSON は main() が読み書きする。置き場 target/intermediate/{機能名}.json は
 #           _config_loader.INTERMEDIATE_DIR と同じ（他スクリプト・basic-design 側も同じ置き場を読む）。
-FEATURE_NAME = get_feature_name_from_argv()
+# --selftest は機能名を取らない(仮の名前にする)
+FEATURE_NAME = "selftest" if "--selftest" in sys.argv else get_feature_name_from_argv()
 INTERMEDIATE_JSON = INTERMEDIATE_DIR / f"{FEATURE_NAME}.json"
 
 
@@ -278,10 +279,18 @@ def update_cross_references(data: dict, flat_map: dict):
         #     REF_FIELDS から event_code を削除（migrate_v49_event_unify.py で全 rename 済）
     }
 
+    # dispatch の文(then_message・condition)の中に書いた処理の番号(F012・F001-EDIT・B003)も置き換える。
+    # flat_map にある番号だけで、前後が英数字の語や、後ろに -ラベル が続く未登録の番号は変えない。
+    old_ids = sorted((k for k in flat_map if isinstance(k, str) and re.fullmatch(r"[FB]\d+(-[A-Za-z0-9]+)?", k)), key=len, reverse=True)
+    in_text = re.compile(r"(?<![A-Za-z0-9])(%s)(?!-?[A-Za-z0-9])" % "|".join(map(re.escape, old_ids))) if old_ids else None
+
     def walk(node):
         if isinstance(node, dict):
             for k, v in node.items():
-                if k in REF_FIELDS:
+                if k in ("then_message", "condition") and isinstance(v, str):
+                    if in_text:
+                        node[k] = in_text.sub(lambda m: flat_map[m.group(1)], v)
+                elif k in REF_FIELDS:
                     if isinstance(v, str) and v in flat_map:
                         node[k] = flat_map[v]
                     elif isinstance(v, list):
@@ -310,6 +319,15 @@ def update_cross_references(data: dict, flat_map: dict):
             new_k = flat_map.get(k, k)
             new_aps[new_k] = v
         sl["area_pattern_subdivisions"] = new_aps
+
+
+def selftest():
+    """update_cross_references の文の中の番号の検査。呼出元: --selftest。"""
+    data = {"dispatch": [{"condition": "F001-EDIT のとき(XF012・F0123・F001-NEW は別)", "then_message": "F012の後にB003へ", "note": "F012", "then_call": "F012"}]}
+    update_cross_references(data, {"F012": "FR12", "F001": "FR1", "F001-EDIT": "FR1-EDIT", "B003": "BE3"})
+    d = data["dispatch"][0]
+    assert d == {"condition": "FR1-EDIT のとき(XF012・F0123・F001-NEW は別)", "then_message": "FR12の後にBE3へ", "note": "F012", "then_call": "FR12"}, d
+    print("[selftest OK] apply_id_scheme.update_cross_references")
 
 
 def main():
@@ -345,4 +363,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    selftest() if "--selftest" in sys.argv else main()

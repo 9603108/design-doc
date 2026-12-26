@@ -17,6 +17,7 @@
 #   - 不一致時は WARN として出力し、開発者に憲法バージョン更新の見落としを通知する
 
 import json
+import os
 import re
 import sys
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))  # G17: python3 -I でも同じフォルダの import を通す
@@ -1427,13 +1428,27 @@ def check_message_severity_prefix(merged: dict) -> list:
     return issues
 
 
-def check_src(merged: dict, sc: dict) -> list:
+def _expand_sc(sc: dict) -> dict:
+    """screen_config の project_root・source_files の ${HOME} と ~ を展開した写しを返す(expandvars → expanduser。ほかのスクリプトと同じ)。
+    WHY: 展開しないと、設定に ${HOME} を書いた案件で出典が『対象のソースに無い』の ERROR になる。呼出元: main・check_src。"""
+    x = lambda v: os.path.expanduser(os.path.expandvars(v)) if isinstance(v, str) else v
+    out = dict(sc)
+    if "project_root" in out:
+        out["project_root"] = x(out["project_root"])
+    if out.get("source_files"):
+        out["source_files"] = [x(v) for v in out["source_files"]]
+    return out
+
+
+def check_src(merged: dict, sc: dict, mechanical=()) -> list:
     """2026-10-13 新設(案 A4): 行の出典 src({file, line_start, line_end}) を検査する。
     (a) src の無い行は WARN。src が1行も無い中間 JSON(A3 の合成より前)では WARN を1件の要約にまとめる。
         validations の src は H4 が行ごとに書くので、無いときの文言に H4 を指す語を足す。
     (b) src.file が screen_config の source_files・backend_files(同じフォルダの補助モジュールを含む)に無い、
         line_start > line_end、line_end がファイルの行数を超える → ERROR(作り話の行番号を止める)。
+    (c) api_spec[].error_patterns の行に src が無いと WARN。mechanical((status_code, condition) の集合)の行は、合成が common_errors から足した行なので除く。
     接続情報: 呼出元 = main() / 入力 = merged・sc / 出力 = [(level, message), ...]"""
+    sc = _expand_sc(sc)
     issues = []
     lists = {
         "events": merged.get("events") or [],
@@ -1453,6 +1468,10 @@ def check_src(merged: dict, sc: dict) -> list:
             if not r.get("src"):
                 hint = "（H4 が行ごとに src を書く）" if name == "validations" else ""
                 issues.append(("WARN", f"[出典] {name}: src が無い(ソースの根拠が不明{hint})"))
+        for a in merged.get("api_spec") or []:
+            for e in a.get("error_patterns") or []:
+                if isinstance(e, dict) and not e.get("src") and (e.get("status_code"), e.get("condition")) not in mechanical:
+                    issues.append(("WARN", f"[出典] api_spec[{a.get('action')}].error_patterns: src が無い(ソースの根拠が不明)"))
     srcs = list(sc.get("source_files") or []) + [str(Path(sc.get("project_root") or ".") / f) for f in sc.get("backend_files") or []]
     allowed_files = {Path(f).resolve() for f in srcs}
     allowed_dirs = {p.parent for p in allowed_files}
@@ -2273,6 +2292,18 @@ def _selftest() -> int:
         if g9_filled:
             print(f"[selftest NG] src を持つ validations で出典の指摘が出た: {g9_filled}")
             return 1
+        os.environ["_SELFTEST_SRC"] = tmp
+        g9_env = check_src({"events": [{"src": [{"file": str(src_file), "line_start": 1, "line_end": 2}]}]}, {"project_root": "${_SELFTEST_SRC}", "source_files": ["${_SELFTEST_SRC}/s.tsx"]})
+        del os.environ["_SELFTEST_SRC"]
+        if g9_env:
+            print(f"[selftest NG] ${{VAR}} を書いた設定で出典の指摘が出た: {g9_env}")
+            return 1
+        ep = {"events": [{"src": src_ref}], "api_spec": [{"action": "a", "src": src_ref, "error_patterns": [
+            {"status_code": 404, "condition": "無い"}, {"status_code": 500, "condition": "共通"}, {"status_code": 400, "condition": "有り", "src": src_ref}]}]}
+        got = check_src(ep, sc_g9, {(500, "共通")})
+        if not (len(got) == 1 and got[0][0] == "WARN" and "error_patterns" in got[0][1]):
+            print(f"[selftest NG] src の無い error_patterns の WARN が1件(合成の行は除く)にならない: {got}")
+            return 1
     # G10: backend_processes の概要が31字以上の ERROR は注記の置き場(db_operations[].remarks)を案内し、front_processes には案内しない。
     g10_long = "あ" * 31
     g10_be = [m for lvl, m in check_description_granularity({"backend_processes": [{"process_id": "BE1", "overview": g10_long}]}, {}) if lvl == "ERROR" and "30 字超" in m]
@@ -2330,7 +2361,7 @@ def main():
     # ソースの識別子(英数字と _ の語)。check_description_granularity が、POS など英大文字だけの略語を
     # 物理名と誤検出しないために使う。ソースは screen_config の source_files と project_root + backend_files。
     try:
-        sc = load_screen_config(feature)
+        sc = _expand_sc(load_screen_config(feature))
     except FileNotFoundError:
         sc = {}
     srcs = list(sc.get("source_files") or []) + [str(Path(sc.get("project_root") or ".") / f) for f in sc.get("backend_files") or []]
@@ -2404,7 +2435,11 @@ def main():
     # 2026-10-13: 中身の穴（名前だけの共通ロジック・物理名残存・未展開の穴・メッセージ ID・DB 操作の英語キー空欄）
     all_issues.extend(check_intermediate_strict(merged))
     # 2026-10-13 案 A4: 出典(src)の無い記述は WARN、対象外のファイル・作り話の行番号は ERROR
-    all_issues.extend(check_src(merged, sc))
+    # 合成(_units.compose)が error_patterns へ足す共通の行: project_config の common_errors・下書きの認証の失敗・入口の except 節
+    from _units import _backend_draft_facts, _draft_common_errors
+    mechanical = {(c.get("status_code"), c.get("condition")) for c in list(project_config.get("common_errors") or []) + _draft_common_errors()}
+    mechanical |= {(e.get("status_code"), e.get("text_expanded") or e.get("message") or "") for e in _backend_draft_facts()[2]}
+    all_issues.extend(check_src(merged, sc, mechanical))
     # B16 (round9): 初期処理の表（件数・一色・固定文）、動作語の空、構成図の ID、共通ロジックの呼出元
     all_issues.extend(check_initialization_items(merged, _load_react_drafts(), sc))
     all_issues.extend(check_event_action(merged))

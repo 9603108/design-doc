@@ -22,6 +22,7 @@ LLM が書いた文言・例示値が、ソース(Python / TSX)の文字列に�
 import ast
 import html
 import json
+import os
 import re
 import sys
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))  # G17: python3 -I でも同じフォルダの import を通す
@@ -327,13 +328,17 @@ def collect_source_strings(files):
         else:
             for m in _QUOTED.finditer(text):
                 out.add(norm(m.group(1) or m.group(2) or ""))
+                # WHY: 画面に出るのは \n や \' を解いた実際の字なので、字面の版に加えて解いた版も持つ(改行を含む文言が『無い』になる)
+                if f.suffix.lower() != ".cs":
+                    out.add(norm(_unescape_quoted(m.group(1) or m.group(2) or "")))
                 # C# の通常文字列では制御文字のエスケープが表示時に空白になる。
                 # 逐語的文字列と、二重にエスケープしたバックスラッシュは展開しない。
                 if f.suffix.lower() == ".cs" and m.group(1) and not text[max(0, m.start()-2):m.start()].endswith(("@", "@$")):
                     value = re.sub(r"\\(\\|[nrt])", lambda x: "\\" if x[1] == "\\" else " ", m[1])
                     out.add(norm(value))
             for m in _TEMPLATE.finditer(text):
-                out.update(norm(p) for p in re.split(r"\$\{[^}]*\}", m.group(1)))
+                for p in re.split(r"\$\{[^}]*\}", m.group(1)):
+                    out.update((norm(p), norm(_unescape_quoted(p))))
             out.update(norm(m.group(1)) for m in _JSX_TEXT.finditer(text))
             # WHY: <strong>や<code>の境界で文が切れている(「<strong>取込欠損の疑い</strong>：…」)ので、インライン要素のタグを外した版からも文を取る
             out.update(norm(m.group(1)) for m in _JSX_TEXT.finditer(_INLINE_TAG.sub("", text)))
@@ -343,6 +348,8 @@ def collect_source_strings(files):
             out.update(_patterns(_INLINE_TAG.sub("", text)))
             # WHY(run15 差7): + で連結した文字列の全文も持つ(画面に出る文面は連結後)。タグを外す前の素の本文から取る(引用符の位置が変わらないように)
             out.update(_concat_strings(text))
+    # WHY: HTML・JSX の文字参照(&lt; &nbsp; など)は画面では実際の字になるので、解いた版でも照合する
+    out |= {norm(html.unescape(s)) for s in out if isinstance(s, str) and "&" in s}
     out.discard("")
     return out
 
@@ -366,7 +373,7 @@ def source_files(feat):
                     yield from walk(v)
         files += list(walk(json.loads(jp.read_text(encoding="utf-8"))))
     # WHY: 相対・名前だけの出典は project_root 基準で実在するパスに解決する(規則は _resolve_src_file の1か所。解決できなければ従来どおり project_root 基準のまま)
-    root = load_screen_config(feat).get("project_root") or "."
+    root = os.path.expanduser(os.path.expandvars(load_screen_config(feat).get("project_root") or "."))
     files = [p if p.is_absolute() else (_resolve_src_file(str(p), root) or Path(root) / p) for p in files]
     files += [q for p in list(files) if p.suffix == ".py" and p.parent.is_dir() for q in p.parent.glob("*.py")]
     return list(dict.fromkeys(files))
@@ -472,6 +479,8 @@ def _example_in_source(text, strings):
     # WHY: 穴をまたぐ例示(「横浜店（レジ2）： 2026-10-05 / 2026-10-09」)は、 / で割る前に式の並びの正規表現で見る(割ると「：」の前後の穴が別々になる)
     if _pat_hit(whole, strings):
         return True
+    # WHY: 例示の中の「実行時の値」はソースに字面が無いので穴にし、前後の固定文だけを照合する
+    whole = whole.replace(_RUNTIME_VALUE_EXAMPLE, "{_}")
     return all(_pat_hit(part, strings) or _in_source(_EX_NUMBER.sub("{_}", part), strings) for part in whole.split(" / "))
 
 
@@ -1967,6 +1976,15 @@ def selftest():
         assert csv_format_claimed(pos), f"肯定文を拾えなかった: {pos}"
     both = [{"no": "CL3", "expression": "画面の表示は整形しない。CSVの値は3桁区切りで整形する"}]
     assert len(check_cl_csv_format(both, [{"formats_numbers": False}])) == 1, "別の文の肯定を見落とした"
+    # エスケープ・文字参照・「実行時の値」を含む文言と例示。固定文が無い例示は今までどおり通さない
+    with tempfile.TemporaryDirectory() as tmp:
+        js = Path(tmp) / "a.js"
+        js.write_text("show('保存できません。\\n後で試して下さい');\nel.innerHTML = `<button>&lt;/&gt;</button><p>取得に失敗しました: ${e}</p>`;\n", encoding="utf-8")
+        es = collect_source_strings([js])
+        assert _in_source(norm("保存できません。\n後で試して下さい"), es), es
+        assert _example_in_source("</>", es), es
+        assert _example_in_source("取得に失敗しました: 実行時の値", es), es
+        assert not _example_in_source("作り話の失敗です: 実行時の値", es), "固定文の無い例示を通した"
     # 追加の照合(_vs_*.py)の自己テスト。WHY: 検査は4つのモジュールに足すので、ここは入口の selftest を1回呼ぶだけにする
     import _vs_checks_ext
     assert _vs_checks_ext.selftest(), "_vs_checks_ext.selftest が False"
