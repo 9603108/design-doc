@@ -480,7 +480,7 @@ def get_front_area_keywords(feature_name: str = None) -> list:
 def get_trigger_dispatch(feature_name: str = None) -> dict:
     """event_code → dispatch 定義の辞書を返す。
 
-    各エントリは { trigger_match_keyword, dispatch[], strip_step_keywords[] } を持つ。
+    各エントリは { dispatch[], strip_step_keywords[], trigger_match_keyword(任意。event_code の無い中間 JSON だけで使う) } を持つ。
     """
     return load_screen_config(feature_name).get("trigger_dispatch", {})
 

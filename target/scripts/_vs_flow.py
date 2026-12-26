@@ -275,7 +275,7 @@ def check_cl_backend_callers(d) -> list[str]:
     if not main:
         return []
     bd = d.get("backend_draft") or {}
-    root = (d.get("screen_config") or {}).get("project_root") or ""
+    root = os.path.expanduser(os.path.expandvars((d.get("screen_config") or {}).get("project_root") or ""))
     action_of = {bp.get("process_id"): (bp.get("endpoint") or {}).get("action") for bp in main.get("backend_processes", [])}
     idx = {"be_action": action_of}
     apis = {a: dict(v, src=_abs_srcs(v.get("src"), root)) for a, v in (bd.get("apis") or {}).items()}

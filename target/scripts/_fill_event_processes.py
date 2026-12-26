@@ -161,7 +161,7 @@ def main():
 
     # trigger_groups から「トリガー文 + 操作」→ calls を引く
     # 目的: event に対応する trigger の calls（フロント処理の ID）を得て、その overview を借用する。
-    # 意味合い: triggers[] は event_ref も event_code も持たない。migrate_v17_to_v18.py が
+    # 意味合い: triggers[] のイベント番号(event_code / event_ref)は版により無いので使わない。migrate_v17_to_v18.py が
     #           description に events[].trigger（無ければ content）を、action に events[].action を
     #           写しているので、この2つの組で突き合わせる。同じ組が複数あるときは出現順に消費する。
     # 接続情報: 下の events ループが event ごとに1件ずつ取り出す。

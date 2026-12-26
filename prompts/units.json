@@ -126,7 +126,7 @@
       "model": "sonnet",
       "title": "画面の設定(screen_config)",
       "prompt": "prompts/S0_画面の設定.md",
-      "writes": "target/intermediate/{機能名}_screen_config.json の areas / process_names_by_event_code / initial_processes / process_overview_overrides / trigger_dispatch",
+      "writes": "target/intermediate/{機能名}_screen_config.json の areas / process_names_by_event_code / initial_processes / process_overview_overrides / trigger_dispatch / area_keyword_fallback",
       "when": "screen_config が雛形のまま(または上の欄が空)のときだけ。並行の単位より先に1回"
     },
     "R1": {
