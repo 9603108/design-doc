@@ -708,6 +708,26 @@ def _nested_colors(depth):
     return palette[depth % len(palette)]
 
 
+def _wrap_note(note, size, width, max_lines):
+    """「、」区切りの説明文を箱の幅で折り返し、行の上限に入らない分は末尾を「ほか」にして返す(全項目は §3.3 の表に出る)。"""
+    items = [s for s in str(note).split("、") if s]
+    lines, cur = [], ""
+    for i, item in enumerate(items):
+        # 続きがある行は、末尾に付ける字(最後の行は「 ほか」、途中の行は「、」)の幅を先に引く
+        def room():
+            tail = "" if i == len(items) - 1 else " ほか" if len(lines) == max_lines - 1 else "、"
+            return width - _mk_text_w(tail, size)
+        if cur and _mk_text_w(f"{cur}、{item}", size) <= room():
+            cur = f"{cur}、{item}"
+            continue
+        if cur:
+            if len(lines) == max_lines - 1:
+                return lines + [cur + " ほか"]
+            lines.append(cur + "、")
+        cur = _mk_clip(item, size, room())
+    return lines + [cur] if cur else lines
+
+
 def _layout_nested_node(node, x, y, w, h, depth, parts):
     """階層構造ノード1件を再帰的に描画する（screen_structure の中核ロジック）。
 
@@ -733,7 +753,7 @@ def _layout_nested_node(node, x, y, w, h, depth, parts):
 
     if children:
         # コンテナ表記: ラベルを枠線上にマスク（背景色矩形）+ テキストで載せる
-        label_w = _text_width_px(label, 9) + 16
+        label_w = _mk_text_w(label, 11) + 12
         parts.append(f'<rect x="{x + 8:.1f}" y="{y - 8:.1f}" width="{label_w:.1f}" height="16" fill="{COLOR["bg"]}"/>')
         parts.append(f'<text x="{x + 14:.1f}" y="{y + 4:.1f}" font-size="11" font-weight="600" fill="{COLOR["ink"]}">{_esc(label)}</text>')
         if note:
@@ -764,8 +784,12 @@ def _layout_nested_node(node, x, y, w, h, depth, parts):
         # 極端に薄くなるケース（treemap分割の性質上、末端ノードは数十px未満になりうる）で
         # note テキストが箱の外に描画されてしまう問題への対処。
         if note and h >= 36:
-            parts.append(f'<text x="{cx:.1f}" y="{cy - 2:.1f}" font-size="11" font-weight="600" fill="{COLOR["ink"]}" text-anchor="middle">{_esc(label)}</text>')
-            parts.append(f'<text x="{cx:.1f}" y="{cy + 13:.1f}" font-size="9" fill="{COLOR["muted"]}" text-anchor="middle">{_esc(note)}</text>')
+            # 説明文は箱の幅で折り返す(行の高さ 12px)。1行のときの位置は従来と同じ
+            note_lines = _wrap_note(note, 9, w - 16, max(1, int((h - 22) // 12)))
+            top = cy - 2 - 6 * (len(note_lines) - 1)
+            parts.append(f'<text x="{cx:.1f}" y="{top:.1f}" font-size="11" font-weight="600" fill="{COLOR["ink"]}" text-anchor="middle">{_esc(label)}</text>')
+            for i, line in enumerate(note_lines):
+                parts.append(f'<text x="{cx:.1f}" y="{top + 15 + 12 * i:.1f}" font-size="9" fill="{COLOR["muted"]}" text-anchor="middle">{_esc(line)}</text>')
         else:
             parts.append(f'<text x="{cx:.1f}" y="{cy + 4:.1f}" font-size="11" font-weight="600" fill="{COLOR["ink"]}" text-anchor="middle">{_esc(label)}</text>')
 
@@ -1054,7 +1078,23 @@ def _wrap_html(svg, title):
 """
 
 
+def _selftest():
+    """説明文の折り返しが幅と行の上限を超えないこと、入り切る文は全項目が残ることを確かめる。"""
+    names = [f"検索項目{i}の見出し" for i in range(60)]
+    for width in (60, 200, 548):
+        for n in (1, 2, 3):
+            got = _wrap_note("、".join(names), 9, width, n)
+            assert len(got) <= n and all(_mk_text_w(s, 9) <= width for s in got), (width, n, got)
+    assert _wrap_note("、".join(names), 9, 548, 2)[-1].endswith(" ほか")
+    assert _wrap_note("コピー、新規、削除", 9, 548, 2) == ["コピー、新規、削除"]
+    assert "".join(_wrap_note("、".join(names[:9]), 9, 548, 2)) == "、".join(names[:9])
+    assert _wrap_note("", 9, 548, 2) == []
+    print("[selftest OK] build_generic_diagram_svg (説明文の折り返し)")
+
+
 def main():
+    if "--selftest" in sys.argv[1:]:
+        return _selftest()
     if len(sys.argv) < 3:
         print("Usage: python3 build_generic_diagram_svg.py <feature_name> <diagram_id>", file=sys.stderr)
         raise SystemExit(1)
