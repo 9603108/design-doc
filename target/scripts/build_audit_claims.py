@@ -32,6 +32,7 @@ EXCERPT_TOTAL = 80
 # WHY(G14 run20): unknown の再判定(sonnet)には、状態の宣言・更新処理・定数など参照先をさらに載せた広い抜粋を渡す。
 # 通常の判定とキャッシュ照合は従来の EXCERPT_TOTAL の抜粋(src_excerpt)のまま、再判定だけが src_excerpt_wide(この予算)を読む。
 EXCERPT_TOTAL_WIDE = EXCERPT_TOTAL * 2
+SRC_RANGE_MAX = 250  # 出典の1範囲を載せる上限の行数(手順の根拠の本体。予算 EXCERPT_TOTAL とは別に数える)
 BLOCK_MAX = 40
 DEPTH2_BLOCK_MAX = 20  # 参照先のさらに先(2段目)は短く切る
 REF_HEADER = "---- 参照先"  # AU_意味の照合.md が text の区切りとして説明する印。変えるなら手順書も直す
@@ -61,6 +62,21 @@ def _src_of(row):
         if isinstance(s, dict) and s.get("file") and isinstance(s.get("line_start"), int):
             return s
     return None
+
+
+def _srcs_of(row):
+    """行の出典（src）のうち、file と開始行がそろったものを全部返す（出現順）。
+    WHY: 1つの処理が離れた複数の範囲(イベントの登録・処理の本体・確認画面の HTML)を根拠に持つ。先頭の1つだけを載せると、
+    残りの範囲に書かれた手順が「根拠が抜粋の外」で unknown になった(HTML の画面の試走で、処理の手順の半分以上)。"""
+    srcs = row.get("src") or []
+    if isinstance(srcs, dict):
+        srcs = [srcs]
+    return [s for s in srcs if isinstance(s, dict) and s.get("file") and isinstance(s.get("line_start"), int)]
+
+
+# スクリプトが機械で足す手順の種別(観測点ログの呼出・応答の画面への写し)。文は定型で、根拠の行も持たない。
+# 観測点ログは build_call_graph.py がソースの呼出から作り、写しの中身(mappings)は verify_intermediate.py と _vs_* が検査する
+_MECHANICAL_STEP_KINDS = {"logging_call", "response_mapping"}
 
 
 def _first_src(merged, section, key_field, key_value):
@@ -203,7 +219,7 @@ def _vl_behavior_srcs(merged, react, lacking):
 
 
 def _candidates(merged, react=None):
-    """判定項目の候補 (kind, 欄の道筋, 記述の本文, src, 主語)。空の記述は候補にしない。
+    """判定項目の候補 (kind, 欄の道筋, 記述の本文, src, 主語, その行の全部の出典)。空の記述と、スクリプトが機械で足した手順は候補にしない。
     WHY: 種類は「意味の判定が要る記述」に限る。型・件数のような機械で決まる欄は verify_* 系に任せる。
     主語(subject)は、文だけでは何の記述か分からない項目(「点数と金額の2列。左段」)の対象を判定者に伝える。
     react は react 下書き(無ければ None)。出典の無い検査(VL)の出典を behaviors から引くのに使う。"""
@@ -218,27 +234,29 @@ def _candidates(merged, react=None):
         if str(it.get("remarks") or "").strip():
             subj = f"画面項目「{it.get('item_name') or ''}」({it.get('item_type') or ''})の備考"
             out.append(("remarks", f"screen_layout.items[{i}].remarks", it["remarks"],
-                        _src_of(it) or _src_from_react(react, "item", it.get("item_name")), subj))
+                        _src_of(it) or _src_from_react(react, "item", it.get("item_name")), subj, _srcs_of(it)))
     for i, fp in enumerate(merged.get("front_processes") or []):
         for j, st in enumerate(fp.get("steps") or []):
-            if str(st.get("description") or "").strip():
+            if str(st.get("description") or "").strip() and st.get("kind") not in _MECHANICAL_STEP_KINDS:
                 subj = f"フロント処理 {fp.get('process_id') or ''}「{fp.get('name') or ''}」の手順{st.get('step_no') or j + 1}"
                 out.append(("fr_step", f"front_processes[{i}].steps[{j}].description", st["description"],
-                            _src_of(st) or _src_of(fp), subj))
+                            _src_of(st) or _src_of(fp), subj, _srcs_of(st) or _srcs_of(fp)))
     for i, cl in enumerate(merged.get("common_logic") or []):
         if str(cl.get("description") or "").strip():
             out.append(("cl", f"common_logic[{i}].description", cl["description"], _src_of(cl),
-                        f"共通ロジック {cl.get('no') or ''}「{cl.get('name') or ''}」の説明"))
+                        f"共通ロジック {cl.get('no') or ''}「{cl.get('name') or ''}」の説明", _srcs_of(cl)))
     for i, v in enumerate(vls):
         if str(v.get("rule") or "").strip():
             out.append(("vl", f"validations[{i}].rule", v["rule"],
                         _src_of(v) or _src_from_api(merged, v) or beh.get(i) or _src_from_error(merged, v) or _src_from_screen(merged, v),
-                        f"検査 {v.get('no') or ''}(対象: {v.get('field') or ''})の rule"))
+                        f"検査 {v.get('no') or ''}(対象: {v.get('field') or ''})の rule"
+                        # 適用の条件は設計書では別の列。文だけ渡すと「条件が抜けている」の誤った ng になる
+                        + (f"。適用の条件(別の列に書いてある): {v['applied_when']}" if v.get("applied_when") else ""), _srcs_of(v)))
     for i, c in enumerate(merged.get("calculations") or []):
         if str(c.get("remarks") or "").strip():
             out.append(("calc_remarks", f"calculations[{i}].remarks", c["remarks"],
                         _src_of(c) or _src_from_react(react, "calc", c.get("name")),
-                        f"計算 {c.get('no') or ''}「{c.get('name') or ''}」の備考"))
+                        f"計算 {c.get('no') or ''}「{c.get('name') or ''}」の備考", _srcs_of(c)))
     return out
 
 
@@ -419,6 +437,23 @@ class _Excerpt:
         self.segs.append((path, i0 + 1, i0 + n, label, body))
         self.total += len(body) + (1 if label else 0)
         return True
+
+    def add_uncovered(self, path, i0, i1, label):
+        """0 始まり i0..i1 のうち、まだどの断片にも無い行を予算と関係なく足す。呼出元 = _excerpt(出典の範囲の残り)。
+        WHY: 出典の範囲は判定の主な根拠なので、参照先の予算(budget)で落とさない。"""
+        lines = _read_lines(path, self.cache)
+        if lines is None:
+            return
+        i1 = min(i1, len(lines) - 1)
+        start = None
+        for i in range(i0, i1 + 2):
+            free = i <= i1 and not self._overlaps(path, i + 1, i + 1)
+            if free and start is None:
+                start = i
+            elif not free and start is not None:
+                self.segs.append((path, start + 1, i, label, lines[start:i]))
+                self.total += i - start + 1
+                start = None
 
     def text(self):
         parts = []
@@ -788,7 +823,7 @@ def _expand(ex, merged, project_root, statement, src, subject=None):
                 take_def(path, plines, name, DEPTH2_BLOCK_MAX)
 
 
-def _excerpt(src, project_root, cache, merged=None, statement="", budget=None, files_out=None, segs_out=None, subject=None):
+def _excerpt(src, project_root, cache, merged=None, statement="", budget=None, files_out=None, segs_out=None, subject=None, srcs=None):
     """src の行の前後 EXCERPT_CONTEXT 行(主抜粋)と、merged があれば文が指す参照先を足した抜粋を返す。読めなければ空文字。
     WHY: 出典の file は絶対パスと project_root 基準の相対が混ざるため、両方に対応する。cache はファイルごとの行の一覧。
     budget は全体の行数の予算(None なら EXCERPT_TOTAL)。build_claims が再判定用に EXCERPT_TOTAL_WIDE で呼び直す。
@@ -797,7 +832,9 @@ def _excerpt(src, project_root, cache, merged=None, statement="", budget=None, f
     segs_out が list なら、断片ごとに {file(絶対パス), line_start, line_end, label, lines} を出現順に足す。
     WHY: 大きすぎて全文を載せられないファイルだけ、依頼文がそのファイルぶんの断片を抜粋の節に出すため。他のファイルは全文で載せる。
     subject は項目の主語(画面項目「…」など)。None でなければ、応答の値を述べる項目にサーバ側の関数を足す(_expand の (1c6))。
-    WHY: build_claims は広い抜粋(src_files・src_segs を集める呼出し)だけに渡し、キャッシュ照合の抜粋(src_excerpt)は変えない。"""
+    WHY: build_claims は広い抜粋(src_files・src_segs を集める呼出し)だけに渡し、キャッシュ照合の抜粋(src_excerpt)は変えない。
+    srcs はその行の全部の出典。主抜粋が載せなかった残り(2つ目以降の範囲・40行で切った続き)を、1範囲 SRC_RANGE_MAX 行まで後ろに足す。
+    キャッシュ照合の抜粋にも入れるので、どの範囲のソースが変わっても前回の ok は引き継がない。"""
     path = _resolve(src["file"], project_root)
     lines = _read_lines(path, cache)
     if lines is None:
@@ -813,6 +850,10 @@ def _excerpt(src, project_root, cache, merged=None, statement="", budget=None, f
             _expand(ex, merged, project_root, statement, src, subject)
         except (OSError, ValueError, RecursionError):
             pass  # 参照先の追加に失敗しても、主抜粋だけは返す
+    for s in srcs or []:
+        i0 = s["line_start"] - 1
+        i1 = min(int(s.get("line_end") or s["line_start"]) - 1, i0 + SRC_RANGE_MAX - 1)
+        ex.add_uncovered(_resolve(s["file"], project_root), i0, i1, "出典の範囲")
     if files_out is not None:
         for seg in ex.segs:
             if str(seg[0]) not in files_out:
@@ -904,8 +945,8 @@ def build_claims(merged, project_root, prior_ok, units, react=None):
     claims = []
     labels = _id_labels(merged)
     page_files = _page_source_files()
-    for kind, road, text, src, subject in _candidates(merged, react):
-        excerpt = _excerpt(src, project_root, cache, merged, text) if src else ""  # 抜粋は元の文(番号つき)で引く
+    for kind, road, text, src, subject, srcs in _candidates(merged, react):
+        excerpt = _excerpt(src, project_root, cache, merged, text, srcs=srcs) if src else ""  # 抜粋は元の文(番号つき)で引く
         if not excerpt:
             print(f"[警告] 抜粋が空のため判定項目から除いた: {road}", file=sys.stderr)
             continue
@@ -917,7 +958,7 @@ def build_claims(merged, project_root, prior_ok, units, react=None):
         src_files = []  # 抜粋が読んだファイル(主+参照先)。再判定の抜粋と同じ範囲で集める
         src_segs = []  # 断片ごとの出典(ファイル・行範囲・ラベル・行)。全文を載せられないファイルの抜粋の節に使う
         excerpt_wide = _excerpt(src, project_root, cache, merged, text_orig, EXCERPT_TOTAL_WIDE, src_files, src_segs,
-                                subject=subject or "")  # 応答の値を述べる項目はサーバ側の関数も載せる(1c6)
+                                subject=subject or "", srcs=srcs)  # 応答の値を述べる項目はサーバ側の関数も載せる(1c6)
         claims.append({
             "id": f"AC{len(claims) + 1:03d}",
             "kind": kind,
@@ -969,6 +1010,17 @@ def _selftest():
             return 0
         if claims[0]["src_excerpt"].splitlines() != [f"line{i}" for i in range(8, 14)]:
             print(f"[selftest NG] 抜粋の行が前後2行の範囲でない: {claims[0]['src_excerpt']!r}")
+            return 0
+        # 処理が離れた複数の範囲を持つときは、全部の範囲(40行で切った続きも)を載せる。機械が足した手順(観測点ログ・応答の写し)は判定項目にしない
+        long_f = Path(tmp) / "long.js"
+        long_f.write_text("\n".join(f"L{i}" for i in range(1, 301)) + "\n", encoding="utf-8")
+        two = [{"file": str(long_f), "line_start": 10, "line_end": 80}, {"file": str(long_f), "line_start": 200, "line_end": 230}]
+        mc = build_claims({"front_processes": [{"src": two, "steps": [
+            {"description": "読み込む", "kind": "note"}, {"description": "[LG1] を呼ぶ", "kind": "logging_call"},
+            {"description": "応答を写す", "kind": "response_mapping"}]}]}, "", set(), units)
+        got_l = [ln for s2 in mc[0]["src_segs"] for ln in s2["lines"]] if mc else []
+        if len(mc) != 1 or got_l != [f"L{i}" for i in list(range(8, 81)) + list(range(200, 231))] or "L230" not in mc[0]["src_excerpt"]:
+            print(f"[selftest NG] 複数の出典の範囲が全部載らない、または機械の手順が残った: {len(mc)} {got_l[:3]} {got_l[-3:]}")
             return 0
         if not all("owner" in c for c in claims):
             print("[selftest NG] owner の欄が無い項目がある")

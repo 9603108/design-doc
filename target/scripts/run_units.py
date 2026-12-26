@@ -549,18 +549,38 @@ def selftest():
             assert gp.count(f"==== ソース: {small_f}") == 1 and f"==== ソース: {big_f}" not in gp, "同じ全文は1 part に1回、上限超えの全文は載せない"
             assert all("text" not in i["src_excerpt"] for i in gitems[:4]) and gitems[0]["src_files"] == [str(small_f)], "節で渡した項目は text を持たない"
             # 上限超えの api.ts 型のファイルだけ抜粋の節。その項目の小さなファイルは全文のまま(混在)
-            assert gp.count(f"==== 抜粋: AC903 {big_f}") == 1 and gp.count(f"==== 抜粋: AC904 {big_f}") == 1 and f"全 {AUDIT_SRC_MAX_BYTES // 6 + 10} 行のうち" in gp, "抜粋の節は項目ごと"
-            assert "   3| def fooApi():" in gp and "---- 断片: fooApi(ファイルの 9000-9001 行)----" in gp, "抜粋の節の行番号は節の先頭を1とする通し番号(見出し行は数えない)"
-            assert "SMALL_SEG" not in gp and f"==== 抜粋: AC904 {small_f}" not in gp, "上限内のファイルの断片は抜粋の節にしない"
+            # 2つの項目の同じ断片は1回だけ載る
+            assert gp.count(f"==== 抜粋: {big_f}") == 1 and gp.count("| main_a") == 1 and f"全 {AUDIT_SRC_MAX_BYTES // 6 + 10} 行のうち" in gp, "抜粋の節はファイルごとに1つ"
+            assert "9000| def fooApi():" in gp and "---- 断片: fooApi(ファイルの 9000-9001 行)----" in gp, "抜粋の節の行番号はファイルの行番号"
+            assert "SMALL_SEG" not in gp and f"==== 抜粋: {small_f}" not in gp, "上限内のファイルの断片は抜粋の節にしない"
             assert gitems[2]["src_files"] == [] and gitems[2]["src_excerpt_files"] == [str(big_f)], "抜粋の節だけの項目"
             assert gitems[3]["src_files"] == [str(small_f)] and gitems[3]["src_excerpt_files"] == [str(big_f)], "全文と抜粋が混ざる項目"
             assert "src_excerpt_files" not in gitems[0], "全文だけの項目は src_excerpt_files を持たない"
             assert gitems[4]["src_excerpt"].get("text") == "抜粋AC905" and "src_files" not in gitems[4], "抜粋の断片が無い項目は従来の text の抜粋"
             assert "evidence_file" in gp and "の両方が根拠になる" in gp and "載せたソースの外を根拠にしない" in gp, "根拠は全文の節と抜粋の節の両方・外は根拠にしない・evidence_file の書き分け"
+            # 画面設定があれば、そのソース(CSS を除く)を開いて定義を確かめてよい
+            css_f = Path(td) / "s.css"
+            css_f.write_text("a{}", encoding="utf-8")
+            sc_f = Path(td) / "機能_screen_config.json"
+            sc_f.write_text(json.dumps({"project_root": td, "source_files": ["small.py", str(css_f)], "backend_files": [str(big_f), "none.py"]}), encoding="utf-8")
+            assert _audit_open_files("機能") == [str(small_f), str(big_f)], _audit_open_files("機能")
+            # HTML が読み込む共通部品(中間 JSON の meta.frontend_files)も開いてよい。外部の CDN と無いファイルは入れない
+            (Path(td) / "common").mkdir()
+            for n in ("part.js", "part.css"):
+                (Path(td) / "common" / n).write_text("x", encoding="utf-8")
+            mj = Path(td) / "機能.json"
+            mj.write_text(json.dumps({"meta": {"frontend_files": [
+                {"path": "/common/part.js", "kind": "js"}, {"path": "/common/part.css", "kind": "css"},
+                {"path": "https://cdn.example.com/x.js", "kind": "external_cdn"}, {"path": "/common/none.js", "kind": "js"}]}}), encoding="utf-8")
+            assert _audit_open_files("機能")[2:] == [str(Path(td) / "common" / n) for n in ("part.js", "part.css")], _audit_open_files("機能")
+            mj.unlink()
+            op = build_audit_prompts("機能", gc)[0]["prompt"]
+            assert "開いてよいファイル:" in op and f"  - {big_f}" in op and "載せたソースの外を根拠にしない" not in op, "開いてよいファイルの一覧"
+            sc_f.unlink()
             # 再判定の依頼文も同じ作り(節・項目の形・決まり)。legacy の項目だけ予算を広げた抜粋の text
             rp = build_audit_retry_prompt("機能", gc, Path(td) / "r.json")
             ritems = json.loads(rp[rp.index("- 判定項目:\n") + len("- 判定項目:\n"):])
-            assert f"==== ソース: {small_f}(全 3 行)====" in rp and f"==== 抜粋: AC904 {big_f}" in rp and "   3| def fooApi():" in rp, "再判定も全文の節と抜粋の節"
+            assert f"==== ソース: {small_f}(全 3 行)====" in rp and f"==== 抜粋: {big_f}" in rp and "9000| def fooApi():" in rp, "再判定も全文の節と抜粋の節"
             assert ritems[3]["src_files"] == [str(small_f)] and ritems[3]["src_excerpt_files"] == [str(big_f)], "再判定も全文と抜粋が混ざる"
             assert ritems[4]["src_excerpt"].get("text") == "広い抜粋AC905", "再判定の legacy は広い抜粋"
             assert all(r in rp for r in _audit_src_rules()), "再判定も audit と同じ根拠・evidence_line の決まり"
@@ -769,24 +789,36 @@ AUDIT_BATCH = 25  # WHY: 1依頼あたりの判定項目の上限。Haiku の1�
 AUDIT_SRC_MAX_BYTES = 60000
 
 
-def _audit_excerpt_section(cid, f, total, segs):
-    """全文を載せられないファイル f の、項目 cid 用の抜粋の節を返す。segs は claim の src_segs のうち f の断片。
-    行頭の番号は、節の本文の通し番号(抜粋の先頭を1。見出し行・断片の見出し行は数えない)。evidence_line はこの番号で書かせる。"""
+def _audit_excerpt_section(f, total, segs):
+    """全文を載せられないファイル f の抜粋の節を返す。segs は、依頼の全項目の src_segs のうち f の断片。
+    重なる・隣り合う断片は1つにまとめ、行の順に1回ずつ載せる。行頭の番号はファイルの行番号(全文の節と同じ)。
+    WHY: 項目ごとに節を分けると、同じ処理の手順の数だけ同じ行を繰り返して依頼文が膨らみ、別の項目の断片にある根拠も使えなかった。"""
     size = f"全 {total} 行のうち" if total else ""
-    out = [f"==== 抜粋: {cid} {f}({size}参照する部分。行頭の番号は抜粋の先頭を1とする通し番号)===="]
-    n = 0
+    text, labels = {}, {}
     for s in segs:
-        out.append(f"---- 断片: {s.get('label') or '主抜粋'}(ファイルの {s.get('line_start')}-{s.get('line_end')} 行)----")
-        for ln in s["lines"]:
-            n += 1
-            out.append(f"{n:4d}| {ln}")
+        first, last = int(s["line_start"]), int(s["line_end"])
+        for no, ln in zip(range(first, last + 1), s["lines"]):  # 末尾の「...(以下略)」は line_end の外なので入らない
+            text[no] = ln
+        if s.get("label") and s["label"] not in labels.setdefault(first, []):
+            labels[first].append(s["label"])
+    out = [f"==== 抜粋: {f}({size}参照する部分。行頭の番号はファイルの行番号)===="]
+    nos = sorted(text)
+    i = 0
+    while i < len(nos):
+        j = i
+        while j + 1 < len(nos) and nos[j + 1] == nos[j] + 1:
+            j += 1
+        names = list(dict.fromkeys(x for no in nos[i:j + 1] for x in labels.get(no, [])))
+        out.append(f"---- 断片: {'・'.join(names) or '主抜粋'}(ファイルの {nos[i]}-{nos[j]} 行)----")
+        out.extend(f"{no:4d}| {text[no]}" for no in nos[i:j + 1])
+        i = j + 1
     return "\n".join(out)
 
 
 def _audit_sources(batch):
     """batch の判定項目が参照するソースを、依頼文に載せる形にする。(text, plan) を返す。
     WHY(G19): 上限はファイルごとに判定する。上限内のファイルは全文を行番号つきで1回ずつ載せ、上限を超える(または読めない)ファイルだけ、
-    その項目が参照する断片(claim の src_segs)を項目ごとの抜粋の節にする。1つの項目に全文と抜粋が混ざってよい。
+    依頼の全項目が参照する断片(claim の src_segs)を、ファイルごとに1つの抜粋の節にまとめる。1つの項目に全文と抜粋が混ざってよい。
     marionet-pilot の api.ts(約361KB)を参照する項目が、他の小さなファイルまで抜粋に戻り unknown になっていた(run22 part 4 の25件)。
     plan は {項目の id: {"full": [全文の節のファイル], "excerpt": [抜粋の節のファイル]}}。
     src_files が空、または抜粋にすべきファイルの断片(src_segs)が無い項目は plan に入れない(従来どおり text の抜粋で渡す)。
@@ -806,36 +838,83 @@ def _audit_sources(batch):
                 big[f] = len(lines)
                 continue
             blocks[f] = f"==== ソース: {f}(全 {len(lines)} 行)====\n" + "\n".join(f"{i:4d}| {ln}" for i, ln in enumerate(lines, 1))
-    plan, sections = {}, []
+    plan, big_segs = {}, {}  # big_segs: 全文を載せられないファイル→全項目の断片
     for c in batch:
         files = c.get("src_files") or []
         if not files:
             continue
         exc = [f for f in files if f not in blocks]
-        secs = []
+        found = {}
         for f in exc:
             fs = [s for s in (c.get("src_segs") or []) if s.get("file") == f and s.get("lines")]
             if not fs:
                 break
-            secs.append(_audit_excerpt_section(c["id"], f, big.get(f), fs))
+            found[f] = fs
         else:
             plan[c["id"]] = {"full": [f for f in files if f in blocks], "excerpt": exc}
-            sections.extend(secs)
+            for f, fs in found.items():
+                big_segs.setdefault(f, []).extend(fs)
+    sections = [_audit_excerpt_section(f, big.get(f), fs) for f, fs in big_segs.items()]
     used = {f for p in plan.values() for f in p["full"]}  # 全文で渡す項目が使うファイルだけ載せる
     return "\n\n".join([b for f, b in blocks.items() if f in used] + sections), plan
 
 
-def _audit_src_rules():
-    """依頼文に全文の節・抜粋の節を載せるときの、根拠と evidence_line の書き方。audit と再判定の依頼文が同じ文面を使う(G19)。"""
-    return [
-        "- 判定の根拠は、この依頼文に載せたソースだけ。全文の節(見出し `==== ソース: <ファイル>(全 N 行)====`)と、"
-        "抜粋の節(見出し `==== 抜粋: <項目の id> <ファイル>(…)====`。大きすぎて全文を載せなかったファイルの、その項目が参照する部分)の両方が根拠になる。"
-        "載せたソースの外を根拠にしない。確かめられなければ unknown",
-        "- 判定項目の src_files は全文の節に載るファイル、src_excerpt_files はその項目の id の抜粋の節に載るファイル。"
+def _audit_open_files(feat):
+    """担当が、依頼文に載っていない定義を確かめるために開いてよいファイル(画面設定の source_html_path・source_files・backend_files と、
+    中間 JSON の meta.frontend_files = HTML が読み込む共通部品の JS・CSS)の絶対パス。画面設定に書いた CSS は除く。
+    WHY(2026-12-26): 入力候補・ロックの解放・選択行の色は共通部品の側に定義があり、画面設定のファイルだけでは unknown になった。
+    WHY: 抜粋に入れる参照先を識別子の一致で先回りして選ぶ方式は、オブジェクトのメソッド(素の JS の this.xxx())や共通部品の先まで届かず、
+    HTML の画面の試走で570件中およそ半分が「定義が抜粋の外」の unknown になった。名前は依頼文に出ているので、担当がその名前で引けば足りる。
+    呼出元: _audit_src_rules。画面設定が無い・読めないときは空(載せたソースだけで判定する)。"""
+    try:
+        sc = json.loads((INTER / f"{feat}_screen_config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    def full(v):
+        return Path(os.path.expandvars(os.path.expanduser(str(v))))
+    root = full(sc.get("project_root") or ".")
+    out = []
+    for v in [sc.get("source_html_path"), *(sc.get("source_files") or []), *(sc.get("backend_files") or [])]:
+        v = v.get("path") if isinstance(v, dict) else v
+        if not v:
+            continue
+        p = root / full(v)  # 絶対パスならそのまま
+        if p.suffix != ".css" and p.is_file() and str(p) not in out:
+            out.append(str(p))
+    try:
+        front = json.loads((INTER / f"{feat}.json").read_text(encoding="utf-8"))["meta"]["frontend_files"]
+    except (OSError, ValueError, KeyError, TypeError):
+        front = []
+    for f in front:
+        v = str((f or {}).get("path") or "")
+        if "://" in v or f.get("kind") not in ("js", "css"):
+            continue
+        p = next((c for c in (root / v.lstrip("/"), Path(v)) if c.is_file()), None)  # サイトの最上位からのパスは project_root の下
+        if p and str(p) not in out:
+            out.append(str(p))
+    return out
+
+
+def _audit_src_rules(open_files=()):
+    """依頼文に全文の節・抜粋の節を載せるときの、根拠と evidence_line の書き方。audit と再判定の依頼文が同じ文面を使う(G19)。
+    open_files(_audit_open_files)があれば、載っていない定義をそのファイルで引いて確かめさせる。"""
+    rules = [
+        "- 判定の根拠は、この依頼文に載せたソース。全文の節(見出し `==== ソース: <ファイル>(全 N 行)====`)と、"
+        "抜粋の節(見出し `==== 抜粋: <ファイル>(…)====`。大きすぎて全文を載せなかったファイルの、判定項目が参照する部分)の両方が根拠になる",
+        "- 判定項目の src_files は全文の節に載るファイル、src_excerpt_files は抜粋の節に載るファイル。"
         "text を持つ項目は従来どおり text が根拠",
-        "- evidence_line: 全文の節ならファイルの行番号(行頭の番号)、抜粋の節ならその節の行頭の通し番号(抜粋の先頭を1。見出し行は数えない)、"
-        "text なら text の先頭を1とする。どのファイルの行かを evidence_file に書く(全文の節・抜粋の節の見出しのファイル。text の項目と根拠なしは null)",
+        "- evidence_line: 全文の節・抜粋の節ならファイルの行番号(行頭の番号)、text なら text の先頭を1とする。"
+        "どのファイルの行かを evidence_file に書く(節の見出し、または開いたファイルの絶対パス。text の項目と根拠なしは null)",
     ]
+    if open_files:
+        rules.append(
+            "- 載せたソースに無い定義(呼ばれている関数の本体・条件・定数・HTML の属性の働き)で判定が決まるときは、unknown にする前に、"
+            "下の「開いてよいファイル」をその名前で検索し、当たった定義の前後だけを読んで判定する。何段先でも名前でたどってよい。"
+            "見ても決まらないときだけ unknown。ほかのファイルと、ソースに無い知識は根拠にしない")
+        rules.append("- 開いてよいファイル:\n" + "\n".join(f"  - {f}" for f in open_files))
+    else:
+        rules.append("- 載せたソースの外を根拠にしない。確かめられなければ unknown")
+    return rules
 
 
 def _audit_item(c, plan=None):
@@ -869,17 +948,18 @@ def build_audit_prompts(feat, claims):
     接続: 呼出元 = main の audit 分岐。手順書は prompts/AU_意味の照合.md(入力の形は判定項目の subject・statement・src_excerpt)。
     """
     au = SKILL / "prompts" / "AU_意味の照合.md"
+    open_files = _audit_open_files(feat)
     chunks = [claims[s:s + AUDIT_BATCH] for s in range(0, len(claims), AUDIT_BATCH)]
     prompts = []
     for n, batch in enumerate(chunks, 1):
         out = INTER / f"{feat}_audit_part_{n}.json"
         first, last = batch[0]["id"], batch[-1]["id"]
         src_text, plans = _audit_sources(batch)
-        src_part = ([*_audit_src_rules(), "- ソース(全文の節と抜粋の節。行番号つき):", src_text] if src_text else [])
+        src_part = ([*_audit_src_rules(open_files), "- ソース(全文の節と抜粋の節。行番号つき):", src_text] if src_text else [])
         prompt = "\n".join([
             f"あなたは part {n}(全 {len(chunks)} part)。書き先は {out}。判定項目は {first}〜{last} の {len(batch)} 件。",
             f"design-doc の意味の照合(haiku)。機能名: {feat}。",
-            f"- 手順書: {au}(読んで従う。正解はこの依頼文に載せたソース(全文の節・抜粋の節・text)だけ)",
+            f"- 手順書: {au}(読んで従う。正解はソースだけ)",
             f"- 書くのは {out} の1ファイルだけ。他の part のファイルは書かない。"
             f"中身は判定の JSON 配列(id・verdict・evidence_line・evidence_file・reason)を、下の判定項目と同じ順・同じ {len(batch)} 件で。id は {first}〜{last} のものだけ",
             *src_part,
@@ -904,12 +984,12 @@ def build_audit_retry_prompt(feat, unknown, retry_out):
         if c["id"] not in plans and c.get("src_excerpt_wide"):
             it["src_excerpt"]["text"] = c["src_excerpt_wide"]
         items.append(it)
-    src_part = [*_audit_src_rules(), "- ソース(全文の節と抜粋の節。行番号つき):", src_text] if src_text else []
+    src_part = [*_audit_src_rules(_audit_open_files(feat)), "- ソース(全文の節と抜粋の節。行番号つき):", src_text] if src_text else []
     return "\n".join([
         f"design-doc の意味の照合の再判定(sonnet)。機能名: {feat}。",
-        f"- 手順書: {SKILL / 'prompts' / 'AU_意味の照合.md'}(読んで従う。正解はこの依頼文に載せたソース(全文の節・抜粋の節・text)だけ)",
+        f"- 手順書: {SKILL / 'prompts' / 'AU_意味の照合.md'}(読んで従う。正解はソースだけ)",
         f"- 書くのは {retry_out} の1ファイルだけ。中身は判定の JSON 配列(id・verdict・evidence_line・evidence_file・reason)",
-        "- 決まり: 載せたソースの外を根拠に ok にしない。確かめられなければ unknown のまま返す",
+        "- 決まり: 推測で ok にしない。確かめられなければ unknown のまま返す",
         *src_part,
         "- 判定項目:",
         json.dumps(items, ensure_ascii=False, indent=1),

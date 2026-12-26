@@ -209,7 +209,44 @@ def extract_frontend_files(html_path: Path) -> list:
             kind, desc = classify_file(src)
             files.append({"path": src, "kind": kind, "description": desc})
 
-    return files
+    return files + _imported_modules(files, html_path, _project_root())
+
+
+# 行頭の静的な import だけを拾う（コメントの中の例文は、行頭が // や * なので当たらない）
+_STATIC_IMPORT = re.compile(r"""^[ \t]*import\s+(?:[^'";]*?\sfrom\s*)?['"]([^'"]+\.m?js(?:\?[^'"]*)?)['"]""", re.M)
+
+
+def _imported_modules(files: list, html_path: Path, root) -> list:
+    """HTML の中と、読み込む JS の中の import をたどり、script タグに出ないモジュールを frontend_files の要素で返す。
+
+    WHY: ES モジュールの画面は部品を import で読むので、script タグだけでは構成ファイルの一覧から漏れる。
+    呼出元: extract_frontend_files。実在しない・外部 URL の import は飛ばす。
+    """
+    seen = {r.resolve() for r in (_referenced_file(f["path"], html_path.parent, root) for f in files) if r}
+    queue = [html_path] + [p for p in sorted(seen) if p.suffix in (".js", ".mjs") and p.is_file()]
+    out = []
+    while queue:
+        cur = queue.pop(0)
+        for ref in _STATIC_IMPORT.findall(cur.read_text(encoding="utf-8", errors="ignore")):
+            target = _referenced_file(ref, cur.parent, root)
+            target = target.resolve() if target else None
+            if target is None or target in seen or not target.is_file():
+                continue
+            seen.add(target)
+            queue.append(target)
+            path = "/" + target.relative_to(root.resolve()).as_posix() if root and target.is_relative_to(root.resolve()) else target.name
+            kind, desc = classify_file(path)
+            out.append({"path": path, "kind": kind, "description": desc})
+    return out
+
+
+def _referenced_file(ref: str, html_dir, root):
+    """HTML の href・src を実ファイルの Path に直す。外部 URL と、起点が無いものは None。呼出元: _source_file_entries。"""
+    ref = ref.split("?", 1)[0].split("#", 1)[0]
+    if not ref or "://" in ref or ref.startswith("//"):
+        return None
+    base = root if ref.startswith("/") else html_dir
+    return base / ref.lstrip("/") if base else None
 
 
 def _source_file_entries(source_files: list, existing: list) -> list:
@@ -227,8 +264,14 @@ def _source_file_entries(source_files: list, existing: list) -> list:
     raw_root = load_screen_config(FEATURE_NAME).get("project_root", "")
     root = Path(os.path.expanduser(os.path.expandvars(raw_root))) if raw_root else None
     seen = {f["path"] for f in existing}
+    # HTML の参照（/common/js/a.js?v=1・a.html）と source_files の絶対パスは書き方が違うので、実ファイルに直して重複を除く
+    raw_html = load_screen_config(FEATURE_NAME).get("source_html_path", "")
+    html_dir = Path(os.path.expanduser(os.path.expandvars(raw_html))).parent if raw_html else None
+    referenced = {r.resolve() for r in (_referenced_file(f["path"], html_dir, root) for f in existing) if r}
     entries = []
     for p in source_files:
+        if p.resolve() in referenced:
+            continue
         if not p.exists():
             print(f"[WARN] source_files のファイルが見つかりません: {p}", file=sys.stderr)
             continue
@@ -587,8 +630,24 @@ def selftest() -> int:
         if got != "db.py":
             print(f"[NG] selftest: 配下外の絶対パス → {got}", file=sys.stderr)
             return 1
+        refs = {"/js/a.js?v=1": "/p/js/a.js", "b.html": "/p/view/b.html", "https://x/y.js": None, "//x/y.js": None}
+        for ref, want in refs.items():
+            got = _referenced_file(ref, Path("/p/view"), Path("/p"))
+            if got != (Path(want) if want else None):
+                print(f"[NG] selftest: _referenced_file({ref}) → {got}", file=sys.stderr)
+                return 1
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            # import の連鎖（HTML → a.js → b.js）をたどり、コメントの例文と実在しない物は足さない
+            (root / "js").mkdir()
+            (root / "p.html").write_text("<script type='module'>\n  import { A } from '/js/a.js?v=2';\n</script>", encoding="utf-8")
+            (root / "js/a.js").write_text("import {\n  b\n} from './b.js';\n// import { c } from './c.js';\nimport './none.js';\n", encoding="utf-8")
+            for n in ("b", "c"):
+                (root / f"js/{n}.js").write_text("", encoding="utf-8")
+            got = [f["path"] for f in _imported_modules([{"path": "p.html"}], root / "p.html", root)]
+            if got != ["/js/a.js", "/js/b.js"]:
+                print(f"[NG] selftest: import の追跡 → {got}", file=sys.stderr)
+                return 1
             (root / "backend").mkdir()
             files = {
                 # 入口: dispatch 表で画面の action を queries_pos の関数へ引く。別の action（画面に無い）も持つ
