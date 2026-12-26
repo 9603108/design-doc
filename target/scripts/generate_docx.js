@@ -1313,7 +1313,7 @@ function sectionDocInfo(meta) {
     blocks.push(buildTable(
       ['種別', 'パス', '説明'],
       frontRows,
-      [2, 7, 6]
+      [2.6, 6.8, 5.6]
     ));
     if (meta.common_parts_note) blocks.push(p(meta.common_parts_note));
   }
@@ -1331,7 +1331,7 @@ function sectionDocInfo(meta) {
     blocks.push(buildTable(
       ['種別', 'パス', '説明'],
       backRows,
-      [2, 7, 6]
+      [2.6, 6.8, 5.6]
     ));
   }
 
@@ -1653,7 +1653,7 @@ function sectionScreenLayout(sl, data) {
     result.push(buildTable(
       [getIdHeaderLabel('area', 'self'), 'エリア名', '説明'],
       areaRows,
-      [1, 4, 11]
+      [1.4, 4, 10.6]
     ));
   }
 
