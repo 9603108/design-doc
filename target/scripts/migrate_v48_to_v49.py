@@ -136,9 +136,20 @@ def migrate_response_to_screen_mapping(data: dict, item_lookup: dict) -> int:
               該当の backend_call step を見つけてその直後に kind='response_mapping' の新 step を挿入。
               既に同 backend_id の response_mapping step がある FR# はスキップ（冪等性）。
               元の backend_processes[].response_spec.response_to_screen_mapping[] は削除（責務を front 側に移譲）。
+              api_spec[].response_mapping_skip_events(イベントコードの配列)を書いた API は、そのイベントで起動する
+              処理には入れない(同じ API でも応答を画面に写さない呼び方があるため)。
     返り値: 挿入した response_mapping step の総数
     """
     inserted = 0
+    # API と BE は endpoint(method・path・action)で結ぶ。backend_processes はこの欄を持たない
+    skip_by_endpoint = {(a.get("method"), a.get("path"), a.get("action")): set(a["response_mapping_skip_events"])
+                        for a in data.get("api_spec", []) or [] if a.get("response_mapping_skip_events")}
+    skip_by_backend = {}
+    codes_by_front = {}
+    if skip_by_endpoint:
+        # WHY: front_processes はイベントコードを持たないので、観測点ログの絞り込みと同じ引き方を使う
+        from apply_logging_steps import _front_event_codes
+        codes_by_front = _front_event_codes(data)
     backend_to_mapping = {}  # backend_id → mappings (with item_ref_no)
     for bp in data.get("backend_processes", []):
         bid = bp.get("process_id", "")
@@ -161,6 +172,8 @@ def migrate_response_to_screen_mapping(data: dict, item_lookup: dict) -> int:
                 entry["screen_item_nth"] = m["screen_item_nth"]
             enriched.append(entry)
         backend_to_mapping[bid] = enriched
+        ep = bp.get("endpoint") or {}
+        skip_by_backend[bid] = skip_by_endpoint.get((ep.get("method"), ep.get("path"), ep.get("action")), set())
         # 元エントリを削除（責務移譲）
         if "response_to_screen_mapping" in rs:
             del rs["response_to_screen_mapping"]
@@ -187,6 +200,8 @@ def migrate_response_to_screen_mapping(data: dict, item_lookup: dict) -> int:
                     continue
                 if bid in existing_mapping_bids:
                     continue  # 既に v49 化済
+                if skip_by_backend[bid] & codes_by_front.get(fp.get("process_id"), set()):
+                    continue  # このイベントでは応答を画面に写さない(response_mapping_skip_events)
                 # 既に直後に response_mapping がある場合はスキップ（連続走査）
                 next_idx = steps.index(s) + 1
                 if next_idx < len(steps) and steps[next_idx].get("kind") == "response_mapping":
@@ -416,6 +431,20 @@ def selftest() -> int:
         m = steps[1]["response_mapping"]["mappings"][0]
         check(m.get("item_ref_no") == "IT46", f"移動後の行が IT46 を指す: {m}")
         check(m.get("screen_item_nth") == 2, f"移動後の行に screen_item_nth=2 が残る: {m}")
+
+    # response_mapping_skip_events: 指定イベントの処理には写し行を入れず、他の処理には入れる
+    skip_data = {
+        "api_spec": [{"method": "POST", "path": "/x", "action": "get", "response_mapping_skip_events": ["E2"]}],
+        "events": [{"no": "EV1", "legacy_event_code": "E1"}, {"no": "EV2", "legacy_event_code": "E2"}],
+        "trigger_groups": [{"triggers": [{"event_ref": "EV1", "calls": ["FR1"]}, {"event_ref": "EV2", "calls": ["FR2"]}]}],
+        "backend_processes": [{"process_id": "BE1", "endpoint": {"method": "POST", "path": "/x", "action": "get"},
+                               "response_spec": {"response_to_screen_mapping": [dict(base, transform="")]}}],
+        "front_processes": [{"process_id": p, "steps": [{"kind": "backend_call", "backend_call": {"backend_id": "BE1"}}]}
+                            for p in ("FR1", "FR2")],
+    }
+    migrate_response_to_screen_mapping(skip_data, lookup)
+    got = [len(f["steps"]) for f in skip_data["front_processes"]]
+    check(got == [2, 1], f"指定イベント(FR2)には写し行を入れず FR1 には入れる: {got}")
 
     # U4(N7): 並行の取得の並び。response_mapping が入った後の並びで、開始時・呼出を先に、応答側を後にまとめる
     def _st(d):

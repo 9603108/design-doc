@@ -241,10 +241,12 @@ function linkifyIdRefs(text, runOpts) {
 // 意味合い: 既存コードの個別 Edit を回避しつつ、全 Paragraph 生成箇所で階層インデントが効くようにする「単一拘束点」設計。
 class Paragraph extends _OriginalParagraph {
   constructor(opts = {}) {
+    // 小見出し・表の説明の段落(spacing.after が 30 か 40)は、次の表と同じページに置く(MAUI は変えない)
+    const keep = !MAUI && opts && opts.spacing && (opts.spacing.after === 30 || opts.spacing.after === 40) ? { keepNext: true } : {};
     if (opts && opts.indent === undefined) {
-      super({ ...opts, indent: { left: currentIndent } });
+      super({ ...opts, ...keep, indent: { left: currentIndent } });
     } else {
-      super(opts);
+      super({ ...opts, ...keep });
     }
   }
 }
@@ -407,8 +409,20 @@ function splitByPeriod(text, runOpts = {}) {
 // MAUI の設計書は、章の決まり文句の導入文・空の小ブロック・中身の無い中間見出しを出さない(main が入力の種類で立てる)
 let MAUI = false;
 function lead(text) {
-  return MAUI ? [] : [p(text)];
+  // 表や図の説明なので、次の要素と同じページに置く
+  return MAUI ? [] : [p(text, { paraOpts: { keepNext: true } })];
 }
+
+// 目的: 全行が空(空文字か「—」)の任意列を表から落とす。中身の無い列が幅を取り、他の列が折り返すのを防ぐ。
+// 接続: 応答表・抽出条件表・エラーパターン表・メッセージ一覧が buildTable の前に呼ぶ。MAUI の出力は変えない。
+function dropEmptyCols(headers, rows, ratios, optional) {
+  const drop = new Set(MAUI ? [] : optional.filter(i => rows.every(r => r[i] === '' || r[i] === '—')));
+  const keep = (_, i) => !drop.has(i);
+  return [headers.filter(keep), rows.map(r => r.filter(keep)), ratios.filter(keep)];
+}
+
+// 目的: 4章のトリガー一覧を 5.1 の呼出元が引くための保持先。main() が代入する。
+let _triggerGroups = [];
 
 function p(text, opts = {}) {
   // v34: currentIndent を参照して本文段落にも階層インデントを適用
@@ -1346,7 +1360,7 @@ function sectionRevisionHistory() {
  */
 function buildProcessFlowFallback(events) {
   if (!events || events.length === 0) {
-    return [p('（構成図PNGの生成に失敗しました。target/diagrams/ 配下の処理構成図PNGを確認してください。）')];
+    return [p('（この画面の業務イベントはありません。）')];
   }
   // 目的: 一覧の各行を「- [<events[].no>] <名称>」の形にする。
   // 意味合い: パイプライン通過後の events[] は overview / name を持たず、業務語の1文は trigger に入る。
@@ -1362,7 +1376,7 @@ function buildProcessFlowFallback(events) {
     })
     .filter(line => line.trim() !== '-');
   return [
-    p('（構成図PNGの埋め込みに失敗したため、主要な業務イベントを一覧表示します。）'),
+    p('主な業務イベントは次のとおりです。'),
     ...asciiBlock(lines.join('\n'))
   ];
 }
@@ -1576,7 +1590,8 @@ function sectionScreenLayout(sl, data) {
       console.warn(`[warn] 画面構成図SVG埋め込み失敗 (${diagram.png_path}): ${e.message}. ASCIIフォールバック`);
     }
   }
-  if (!(isMock && svgEmbedded)) {
+  // 図を埋め込めたら ASCII 図は重複なので出さない。MAUI の論理エリア図は従来どおり両方出す
+  if (!(svgEmbedded && (isMock || !MAUI))) {
     result.push(...asciiBlock(ascii));
   }
   result.push(...figure);
@@ -2097,9 +2112,14 @@ function sectionFrontProcesses(frontProcesses, opts = {}) {
 
       // 起動トリガー（called_by_triggers）— v51 憲法: §4 トリガー配下
       if (fp.called_by_triggers && fp.called_by_triggers.length > 0) {
+        // 4章と同じトリガー ID([TRn])で示す。引けないときと MAUI は従来の章番号表記
         const triggerRefs = fp.called_by_triggers.map(cb => {
+          const ids = MAUI ? [] : _triggerGroups.filter(g => g.kind === cb.group_kind && g.category === cb.group_category)
+            .flatMap(g => g.triggers || [])
+            .filter(t => (t.front_refs || t.calls || []).includes(fp.process_id) || (t.dispatch || []).some(d => d.then_call === fp.process_id))
+            .map(t => `[${t.trigger_no}]`);
           const kindLabel = cb.group_kind === 'screen_operation' ? '4.1' : (cb.group_kind === 'auto' ? '4.2' : '4.3');
-          return `§${kindLabel} ${cb.group_category} (No.${cb.trigger_no})`;
+          return `§${kindLabel} ${cb.group_category} ${ids.length ? ids.join(' ') : `(No.${cb.trigger_no})`}`;
         }).join(' / ');
         blocks.push(p(`呼出元: ${triggerRefs}`));
       }
@@ -2300,7 +2320,7 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
   const blocks = [
     h3(`${prefix} ${MAUI ? 'サーバー連携処理' : 'バックエンド処理'}`),
     // v50.5: 旧形式 B001〜 ハードコードを id_scheme.json prefix 経由で動的化
-    ...lead(`フロント処理（§5.1）から呼ばれるバック側の処理本体です。各処理は ${getCategoryPrefix('backend_process', 'BE')}1〜の連番 ID で識別され、業務機能カテゴリ（エリア）でグルーピングしています。1 API エンドポイント (method + path + action) = 1 バック処理 の原則で対応します。`),
+    ...lead(`画面側の処理（§5.1）から呼び出される、サーバー側の処理です。各処理は ${getCategoryPrefix('backend_process', 'BE')}1〜の連番 ID で識別され、業務機能カテゴリ（エリア）でグルーピングしています。1 API エンドポイント (method + path + action) = 1 バック処理 の原則で対応します。`),
     // A2（2026-07-18）: h4/h5 は目次(TOC)範囲外のため、カテゴリ内の全処理を俯瞰する一覧表を追加。
     ...buildProcessIndexTable(backendProcesses, 'process_id', 'name', 'overview')
   ];
@@ -2390,6 +2410,15 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
       ));
     }
 
+    // サーバー側の処理順(backend_processes[].flow、1要素1文)
+    if (bp.flow && bp.flow.length > 0) {
+      blocks.push(new Paragraph({
+        children: [new TextRun({ text: '【処理の流れ】', font: FONT_BODY, size: SIZE_BODY, bold: true })],
+        spacing: { before: 60, after: 40 }
+      }));
+      bp.flow.forEach((text, i) => blocks.push(p(`${i + 1}. ${text}`)));
+    }
+
     // v49: 【内部処理】→【②DB問合せ】に再構成
     //      内容は db_operation step のみに絞る。観測点ログ呼出 step は §6.7 への参照リンクを末尾サマリにまとめる。
     //      response_build step は ③ JSON レスポンス表の transform_backend 列で表現するため独立表示しない。
@@ -2401,7 +2430,7 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
         children: [new TextRun({ text: '【②DB問合せ】', font: FONT_BODY, size: SIZE_BODY, bold: true })],
         spacing: { before: 60, after: 40 }
       }));
-      blocks.push(p(`${dbOpSteps.length} 本の DB 操作を順次実行する。各操作の SQL 詳細（SELECT項目 / FROM・JOIN / WHERE / 集計・計算 / ORDER BY）を以下の小節（②-1 ②-2 ...）で展開する。`));
+      blocks.push(p(`${dbOpSteps.length} 本の DB 操作を${dbOpSteps.some(s => s.db_op_detail.execute_when) ? '持つ。条件に合うものを番号順に実行する' : '順次実行する'}。各操作の SQL 詳細（SELECT項目 / FROM・JOIN / WHERE / 集計・計算 / ORDER BY）を以下の小節（②-1 ②-2 ...）で展開する。`, { paraOpts: { keepNext: !MAUI } }));
       // 各 db_operation を ②-N サブ番号で展開
       // 意味合い: db_op_detail.sub_no（migrate_v48_to_v49.py で採番）を「②-N」表示に組み立てる。
       //          SQL 識別子は v49 で DB# 廃止、§6.2 BEX 内の章内サブ番号で完結。
@@ -2414,6 +2443,7 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
           children: [new TextRun({ text: `②-${subNo} ${subTitle}${opType ? `（${opType}）` : ''}`, font: FONT_BODY, size: SIZE_BODY, bold: true })],
           spacing: { before: 60, after: 30 }
         }));
+        if (dbOp.execute_when) blocks.push(p(`実行条件: ${dbOp.execute_when}`, { paraOpts: { keepNext: !MAUI } }));
         renderDbOperationDetail(blocks, dbOp, maps);
       }
     }
@@ -2475,7 +2505,6 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
         children: [new TextRun({ text: `【③JSONレスポンス】 ${respSpec.pattern || ''}`, font: FONT_BODY, size: SIZE_BODY, bold: true })],
         spacing: { before: 60, after: 40 }
       }));
-      blocks.push(p('DB 問合せの結果を統合・加工してフロントに返す JSON 構造。「データ起源」列で「どの SELECT のどの列から来たか」「バック側の算出か」を辿れる。フロント側の画面表示変換は §5.1 該当フロント処理を参照。'));
       const respRows = respItems.map(r => {
         // v49: source / transform_backend が migrate_v48_to_v49 で追加される。
         //      未設定の場合は空文字でフォールバック（後段 Agent or 手動編集で埋める前提）。
@@ -2511,11 +2540,16 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
       });
       // v48: 「No」は api カテゴリの header_self
       // v49: 列構成を 5 → 6 列に拡張（データ起源 / バック側の加工 追加）
-      blocks.push(buildTable(
+      const [respHead, respBody, respRatios] = dropEmptyCols(
         [getIdHeaderLabel('api', 'self'), 'JSON キー', '表示名', '型', 'データ起源', 'バック側の加工'],
         respRows,
-        [1, 4, 2, 1, 4, 4]
-      ));
+        MAUI ? [1, 4, 2, 1, 4, 4] : [1, 4, 3, 3, 4, 4],
+        [4]
+      );
+      // 説明文は、出す列に合わせる(データ起源の列が無ければ列の説明も出さない)
+      const originNote = respHead.includes('データ起源') ? '「データ起源」列で「どの SELECT のどの列から来たか」「バック側の算出か」を辿れる。' : '';
+      blocks.push(p(`DB 問合せの結果を統合・加工してフロントに返す JSON 構造。${originNote}フロント側の画面表示変換は §5.1 該当フロント処理を参照。`, { paraOpts: { keepNext: !MAUI } }));
+      blocks.push(buildTable(respHead, respBody, respRatios));
     }
 
     // v49: 【レスポンスの画面表示先】表は §6.1 FRX に移動済（migrate_v48_to_v49.py が response_mapping kind step として挿入）
@@ -2538,11 +2572,12 @@ function sectionBackendProcesses(backendProcesses, maps, opts = {}) {
         // fallback-ok: error_code が無い行は「—」で描く
         e.error_code || '—'
       ]);
-      blocks.push(buildTable(
+      blocks.push(buildTable(...dropEmptyCols(
         ['発生条件', 'ステータス', 'メッセージID', 'エラー code'],
         errRows,
-        [6, 2, 3, 3]
-      ));
+        [6, 2, 3, 3],
+        [2, 3]
+      )));
     }
     }  // for items の閉じ
   }  // for grouped (area) の閉じ
@@ -2644,11 +2679,12 @@ function renderDbOperationDetail(blocks, dbOp, maps) {
       children: [new TextRun({ text: '  ▸ 抽出条件', font: FONT_BODY, size: SIZE_BODY, bold: true })],
       spacing: { before: 40, after: 30 }
     }));
-    blocks.push(buildTable(
+    blocks.push(buildTable(...dropEmptyCols(
       ['AND/OR', 'テーブル', '列', '条件', '値', 'param#', 'パラメータ', '適用'],
       rows,
-      [1, 3, 3, 1, 3, 1, 3, 2]
-    ));
+      MAUI ? [1, 3, 3, 1, 3, 1, 3, 2] : [1, 3, 3, 2, 3, 1, 3, 2],
+      [5, 6]
+    )));
   }
   // E3: グルーピング・集計・並び順。where の後・登録値の前。空の表は出さない。
   // 接続: 入力 = migrate_v17_to_v18.build_backend_processes が db_op_detail へ写す group_by / aggregate / order_by(H2 が書き、下書きの features・group_by が元)
@@ -3249,18 +3285,26 @@ function sectionMessages(messages, opts = {}) {
       )
     ];
   }
+  // 種別は日本語で出す。画面の確認ダイアログ(confirm、または確認の文末)は「確認」。行の色は元の severity で決める
+  const labels = { error: 'エラー', warning: '警告', info: '通知' };
+  messages.forEach((m, i) => {
+    rows[i][3] = m.confirm || /(か？|ますか。)$/.test(m.message || '') ? '確認' : labels[m.severity] || rows[i][3];
+    rows[i][5] = rows[i][5] || '画面';
+  });
+  const fills = messages.map(m => (m.severity === 'error' ? FILL_ERROR : m.severity === 'warning' ? FILL_WARNING : undefined));
+  // メッセージID(code)が全行 No と同じなら 1 列にする
+  const sameId = rows.every(r => r[0] === r[1]);
+  let [head, body, ratios] = dropEmptyCols(
+    [sameId ? 'メッセージID' : getIdHeaderLabel('message', 'self'), 'メッセージID', 'エラー code', '種別', '本文', '発行 API'],
+    rows, [2, 3, 3, 2, 7, 4], [2]);
+  if (sameId) [head, body, ratios] = [head, body, ratios].map((a, k) => (k === 1 ? a.map(r => r.filter((_, i) => i !== 1)) : a.filter((_, i) => i !== 1)));
   return [
     heading,
     // B2（2026-07-19）: 主要一覧表への表番号キャプション試験導入（画面項目一覧・トリガー一覧と同方針）
     buildTableCaption(prefix, 'メッセージ一覧').paragraph,
     // v50.5: 6 列構成。新体系 message_id は message カテゴリの header_self、「メッセージID」列は messages[].code、「エラー code」列は api_spec の error_code を message_id で結んだもの（結べなければ空）
     // A4（2026-07-18）: 種別列（rows[i][2]）の値で行全体を淡色に。error=赤系/warning=黄系/info=白のまま。
-    buildTable(
-      [getIdHeaderLabel('message', 'self'), 'メッセージID', 'エラー code', '種別', '本文', '発行 API'],
-      rows,
-      [2, 3, 3, 2, 7, 4],
-      { rowFill: (row) => (row[3] === 'error' ? FILL_ERROR : row[3] === 'warning' ? FILL_WARNING : undefined) }
-    )
+    buildTable(head, body, ratios, { rowFill: (_, i) => fills[i] })
   ];
 }
 
@@ -3301,7 +3345,7 @@ function sectionIdIndex(data) {
   if (rows.length === 0) return [];
   return [
     h2('付録A. ID索引'),
-    ...lead('本書で使用する全 ID の一覧です。ID 列はクリックすると該当箇所へジャンプします。'),
+    ...lead(`本書で使用する ID（${[...new Set(rows.map(r => `${r[0].slice(1, 3)}: ${r[1]}`))].join('、')}）の一覧です。ID 列はクリックすると該当箇所へジャンプします。`),
     buildTable(['ID', '種別', '業務名称'], rows, [2, 3, 10])
   ];
 }
@@ -3337,7 +3381,7 @@ function sectionCalculations(calculations, opts = {}) {
   // 意味合い: レビュー指摘「§6.4 計算式の参照元不明」への対応。§6.1/§6.2 で参照される計算式カタログである旨を明示。
   const blocks = [
     topHeading,
-    ...lead('§5.1 フロント処理 / §5.2 バック処理 の各処理仕様表内で「合計金額を計算」「税額を計算」等として参照される、業務計算式の個別仕様カタログです。各計算式の【入力】【出力】【備考】に「業務的にどの場面・どの処理で使われるか」を記述しています。'),
+    ...lead('§5.1 フロント処理 / §5.2 バック処理 の各処理から参照される、業務計算式の個別仕様カタログです。各計算式の【入力】【出力】【備考】に「業務的にどの場面・どの処理で使われるか」を記述しています。'),
     // A2（2026-07-18）: h3/h4 は目次(TOC)範囲外のため、カテゴリ内の全計算式を俯瞰する一覧表を追加。
     ...buildProcessIndexTable(calculations, 'no', 'name', 'formula')
   ];
@@ -4036,6 +4080,13 @@ function sectionParameters(parameters, opts = {}) {
 /**
  * 共通ビジネスロジック（v17: §6 配下対応で prefix/level 引数化）
  */
+// 目的: 5.5 の種別(中間 JSON の英語の kind)を日本語にする。対応に無い値は Step 種別の表(mapKindToLabel)で引く。MAUI は変えない。
+function clKindLabel(kind) {
+  if (MAUI || !kind) return kind;
+  const map = { judgment: '判定', check: '判定', branch: '判定', validation: '判定', calculation: '計算', format: '整形', convert: '整形', fetch: '取得', load: '取得', argument: '引数', return: '戻り値' };
+  return map[kind] || mapKindToLabel(kind);
+}
+
 function sectionCommonLogic(commonLogic, opts = {}) {
   // 目的: §5.5 共通ビジネスロジック (CL) を v51 §3 共通 7 項目 + §4 共通列で出力する。
   //       FR/BE/DB と同じ「H4 個別小節 + 概要表 + (1)入力 + (2)処理 + (3)出力 + (4)エラー」5 ブロック構造。
@@ -4067,7 +4118,7 @@ function sectionCommonLogic(commonLogic, opts = {}) {
   //          参照される業務横断ロジックの個別仕様カタログである旨を明示。
   //          例示は実装言語・特定の型名に依らない言い方にする（対象システムの言語を問わず読めるため）。
   // 接続情報: sectionCommonLogic の章見出し直後に出す導入文。
-  blocks.push(...lead('§5.1 フロント処理 / §5.2 バック処理 の各処理仕様表内で「小数の精度を保つ計算」「端数処理」等として参照される、業務横断で使われる共通ビジネスロジックの個別仕様カタログです。各 CL は「概要表 → 入力 → 処理 → 出力 → エラー」の順で展開されます。'));
+  blocks.push(...lead('§5.1 フロント処理 / §5.2 バック処理 の各処理仕様表内で「小数の精度を保つ計算」「端数処理」等として参照される、業務横断で使われる共通ビジネスロジックの個別仕様カタログです。各 CL は「概要表 → 入力 → 処理 → 出力 → エラー」の順で展開されます（該当が無い区分は省きます）。'));
   // A2（2026-07-18）: h4 は目次(TOC)範囲外のため、カテゴリ内の全 CL を俯瞰する一覧表を追加。
   blocks.push(...buildProcessIndexTable(commonLogic, 'no', 'name', 'description'));
 
@@ -4133,7 +4184,7 @@ function sectionCommonLogic(commonLogic, opts = {}) {
       ['動作場所', cl.runtime_location || '（未指定）'],
       ['呼出元', callerDisplay],
       ['呼出先', calleeDisplay]
-    ].filter(row => !MAUI || row[1] !== '（該当なし）');
+    ].filter(row => row[1] !== '（該当なし）' || (!MAUI && row[0] !== '呼出先'));
     // 分類見直し欄: _classification_review='CA 統合候補' の場合のみ表示
     // 意味合い: v51 §16 「CL = システム全体スコープ限定」違反疑いを docx 上でマーク。
     //           業務担当者が CL → CA 物理移動の要否をレビュー可能にする。
@@ -4172,7 +4223,7 @@ function sectionCommonLogic(commonLogic, opts = {}) {
           : (it.purpose || '');
         return [
           String(it.no || ''),
-          it.kind || '引数',
+          clKindLabel(it.kind) || '引数',
           it.item_name || '',
           it.type || '—',
           purposeCell
@@ -4183,10 +4234,8 @@ function sectionCommonLogic(commonLogic, opts = {}) {
         inputRows,
         inputColRatios
       ));
-    } else if (MAUI) {
-      blocks.pop();
     } else {
-      blocks.push(p('（該当なし）'));
+      blocks.pop();
     }
 
     // ========================================================================
@@ -4212,7 +4261,7 @@ function sectionCommonLogic(commonLogic, opts = {}) {
 
       const stepRows = cl.processing_steps.map(st => [
         String(st.no || ''),
-        st.kind || '演算',
+        clKindLabel(st.kind) || '演算',
         tdCellWithDetails(st, 'description', colWidths[2])
       ]);
       blocks.push(buildTable(
@@ -4248,7 +4297,7 @@ function sectionCommonLogic(commonLogic, opts = {}) {
           : (o.purpose || '');
         return [
           String(o.no || ''),
-          o.kind || '戻り値',
+          clKindLabel(o.kind) || '戻り値',
           o.item_name || '',
           o.type || '—',
           purposeCell
@@ -4259,10 +4308,8 @@ function sectionCommonLogic(commonLogic, opts = {}) {
         outRows,
         outColRatios
       ));
-    } else if (MAUI) {
-      blocks.pop();
     } else {
-      blocks.push(p('（該当なし）'));
+      blocks.pop();
     }
 
     // ========================================================================
@@ -4287,10 +4334,8 @@ function sectionCommonLogic(commonLogic, opts = {}) {
         errRows,
         [1, 5, 2, 5]
       ));
-    } else if (MAUI) {
-      blocks.pop();
     } else {
-      blocks.push(p('（該当なし）'));
+      blocks.pop();
     }
 
     // B1（2026-07-19）: derivation_chain 図（導出チェーン長3以上または分岐ありのロジックのみ対象、
@@ -4397,11 +4442,14 @@ function main() {
 
   // 全セクションを順次組み立て
   MAUI = meta.source_kind === 'maui';
+  _triggerGroups = data.trigger_groups || [];
   const mauiParts = { h2, h3, p, buildTable, note: mauiSourceNote };
   const children = [];
 
   // H1 + TOC
-  children.push(h1(`${documentName} ${docTitle}`));
+  // 表題と「目次」は目次に載せないよう見出しにしない(MAUI は従来どおり見出し)
+  const plainTitle = (text, size) => new Paragraph({ children: [new TextRun({ text, font: FONT_BODY, size, bold: true, color: COLOR_H1 })], spacing: { before: 240, after: 120 } });
+  children.push(MAUI ? h1(`${documentName} ${docTitle}`) : plainTitle(`${documentName} ${docTitle}`, SIZE_H1));
   // WHY: 画面番号のある案件は、目次の見出しで番号と画面名を示す。番号は案件設定 maui_screen_numbers、章番号は変えない。
   const screenNumber = (projectConfig.maui_screen_numbers || {})[featureName];
   children.push(new Paragraph({
@@ -4409,7 +4457,7 @@ function main() {
       text: screenNumber ? `目次　${screenNumber} ${documentName.replace(/画面$/, '')}` : '目次',
       font: FONT_BODY, size: SIZE_H2, bold: true
     })],
-    heading: HeadingLevel.HEADING_2,
+    ...(MAUI ? { heading: HeadingLevel.HEADING_2 } : {}),
     spacing: { before: 240, after: 120 }
   }));
   // v30: 目次の動的フィールド仕様の案内（docx-js は TOC をフィールド形式で出力するため、
@@ -4505,23 +4553,23 @@ function main() {
         },
         heading2: {
           run: { size: SIZE_H2, bold: true, font: FONT_BODY, color: COLOR_H2 },
-          paragraph: { spacing: { before: 240, after: 180 }, outlineLevel: 1 }
+          paragraph: { spacing: { before: 240, after: 180 }, outlineLevel: 1, keepNext: !MAUI }
         },
         heading3: {
           run: { size: SIZE_H3, bold: true, font: FONT_BODY, color: COLOR_H3 },
-          paragraph: { spacing: { before: 180, after: 120 }, outlineLevel: 2 }
+          paragraph: { spacing: { before: 180, after: 120 }, outlineLevel: 2, keepNext: !MAUI }
         },
         heading4: {
           run: { size: SIZE_H4, bold: true, font: FONT_BODY, color: COLOR_H4 },
-          paragraph: { spacing: { before: 120, after: 80 }, outlineLevel: 3 }
+          paragraph: { spacing: { before: 120, after: 80 }, outlineLevel: 3, keepNext: !MAUI }
         },
         heading5: {
           run: { size: SIZE_H5, bold: true, font: FONT_BODY, color: COLOR_H5 },
-          paragraph: { spacing: { before: 100, after: 60 }, outlineLevel: 4 }
+          paragraph: { spacing: { before: 100, after: 60 }, outlineLevel: 4, keepNext: !MAUI }
         },
         heading6: {
           run: { size: SIZE_H6, bold: true, font: FONT_BODY, color: COLOR_H6 },
-          paragraph: { spacing: { before: 80, after: 50 }, outlineLevel: 5 }
+          paragraph: { spacing: { before: 80, after: 50 }, outlineLevel: 5, keepNext: !MAUI }
         }
       }
     },

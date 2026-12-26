@@ -1033,11 +1033,22 @@ def _draft_cols(apis):
     return [c for a in (apis or {}).values() for d in a.get("db_operations") or [] for c in d.get("columns") or []]
 
 
-def check_db_names(data, apis):
+def _given_logical_tables():
+    """project_config の table_logical_names の論理表名(値)の集合。合成が「(推定)」を付けない表。
+    WHY: 合成(_compose_db_facts._assign_table_names)は根拠のある表に印を付けないので、検査もその表の「(推定)」無しは指摘しない。
+    読み方は _compose_db_facts.fill と同じ(FEATURE_NAME が無ければ空)。呼出元: main(check_db_names の given に渡す)。"""
+    import os
+    from _config_loader import load_project_config
+    # fallback-ok: 業務の値ではなく任意の設定欄。無ければ空(印を付けない表が無いだけ)
+    terms = (load_project_config().get("table_logical_names") or {}) if os.environ.get("FEATURE_NAME") else {}
+    return set(terms.values())
+
+
+def check_db_names(data, apis, given=frozenset()):
     """DB の名前を、backend 下書きの事実と突き合わせる(B15 a。ERROR)。
     [物理列]: physical_column が空の行で、同じ表の実列が1つに決まる(H2 が補えるもの)/ 句(where・group_by・order_by)の論理列が物理名のまま。
     [結合]: joins の条件に表の別名(s.・p.)が残る。
-    [論理表]: 論理表の名前に「(推定)」が付いていない(出所は DDL に無いので、合成が機械で付ける)。
+    [論理表]: 論理表の名前に「(推定)」が付いていない(出所は DDL に無いので、合成が機械で付ける)。given(table_logical_names の論理表名)の表は合成が印を付けないので指摘しない。
     [論理名]: 論理名に「と」「および」があり、別名1つで複数の列を括っている(別名1つに論理名1つ)。
     呼出元: main(下書きが無くても、最終の JSON の句・結合・論理表は見る)。"""
     names = [r for r in data.get("logical_names") or [] if isinstance(r, dict)]
@@ -1070,7 +1081,7 @@ def check_db_names(data, apis):
     for where, rs in sections:
         for r in rs:
             t = r.get("logical_table") if isinstance(r, dict) else None
-            if t and not t.endswith("(推定)"):
+            if t and not t.endswith("(推定)") and t not in given:
                 lt[(where, t)] = lt.get((where, t), 0) + 1
     problems += [f"[論理表] {where}: 論理表「{t}」に(推定)が無い({n} 箇所) → 差し戻し先 H2" for (where, t), n in lt.items()]
     return problems
@@ -1744,6 +1755,11 @@ def selftest():
     tags = [g.split(" ")[0] for g in got]
     assert tags.count("[物理列]") == 3 and tags.count("[結合]") == 1 and tags.count("[論理表]") == 2 and tags.count("[論理名]") == 1, got
     assert any("shops.name" in g and "差し戻し先 H2" in g for g in got) and any("pos.kai_date" in g for g in got), got
+    # 論理表の外れ: table_logical_names の表(given)は(推定)が無くても指摘しない。残りの表は今までどおり指摘する
+    got_one = check_db_names({"logical_names": names_bad, "db_operations": [op_bad]}, apis_db, given={"shops"})
+    assert [g.split(" ")[0] for g in got_one].count("[論理表]") == 1, got_one
+    got_all = check_db_names({"logical_names": names_bad, "db_operations": [op_bad]}, apis_db, given={"shops", "店舗マスタ"})
+    assert [g.split(" ")[0] for g in got_all].count("[論理表]") == 0, got_all
     assert _AND_WORD.search("店舗と日付") and not _AND_WORD.search("店舗ごとに"), "「と」は名詞を括る語だけ拾う"
     # B15 b: 件数の単位に日付以外を含むのに「日数」と書いた項目は ERROR。日付だけの単位は日数でよい
     apis_r = {"act": {"db_operations": [{"aggregate_units": [{"func": "count", "arg": "*", "alias": "days", "scope": "main", "group_by": ["pos.mise_no", "pos.reji_no"]}]}]}}
@@ -2055,7 +2071,7 @@ def main(argv=None):
     kind_problems = check_kinds(data.get("validations") or data.get("validations_frontend"), data.get("front_processes"), beh)
     fetch_problems = check_fetch_plan(plan, data.get("front_processes"))
     # B15: 合成後の DB 名・数え方・選択肢・SQL の文字列・禁止語(ERROR)
-    db_problems = check_db_names(data, bapis)
+    db_problems = check_db_names(data, bapis, given=_given_logical_tables())
     remark_problems = check_item_remarks_units(data, bapis, rd_all, strings)
     enum_problems = check_enum_mentions(data, rd_all)
     literal_problems = check_literal_transform(data, bapis)

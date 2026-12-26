@@ -24,7 +24,7 @@
 ## 書く欄(`_unit_H2.json`。db_operations の行を作る)
 - `logical_names[]`: {physical_table, logical_table, physical_column, logical_column}。dataset に出る列を全部。kind が alias_only の列の行は alias_name(別名)も持ち、physical_column は空にする(実列の行は alias_name を省いてよい)
   - 別名を physical_column に書いた・logical_names で alias_name を落とした行は、検査(verify_partials)と合成が下書きの事実から機械で直す(推測では直さない)。それでも別名の行が1行も無い列は [列の省略] で差し戻す
-- `db_operations[]`: {id, api_endpoint, operation_type, dataset[], joins[], where[], group_by[], aggregate, order_by[], insert_values[], update_values[], transaction, error_message_id}
+- `db_operations[]`: {id, api_endpoint, operation_type, dataset[], joins[], where[], group_by[], aggregate, order_by[], insert_values[], update_values[], transaction, error_message_id, execute_when}
   - id は `db_op_<action>`(1つの action に SQL が複数なら `db_op_<action>_<n>`、実行順)
   - api_endpoint は {action}。trigger_events は書かない(apply_react_draft.py が下書きから写す。HTML の画面だけ event_code を書く)
     - trigger_events は「その action の API を呼ぶイベント」。別の API の中で同じ SQL が動くだけのイベントは書かず、その API の related_db_operations に id を挙げる。details の呼出と食い違うと検査が [参照] で差し戻す
@@ -33,6 +33,7 @@
   - dataset は1列1行: {no, logical_table, logical_column, physical_table, physical_column}。論理名は logical_names と同じ字面
   - joins・where・order_by は SQL を構造化表へ写す(生の SQL 文字列は書かない)。並び順の方向は 昇順 / 降順
   - INSERT / UPDATE / DELETE は transaction を true
+  - execute_when は、その DB 操作を実行する条件の文。無条件なら書かない。ソースに根拠がある条件だけ書く
 - 物理テーブル名は英数字と _ だけ。論理名に角括弧・「集計結果の列」などの仮の表記を残さない
 - where の行は value に右辺の値を書く(下書きの where[].value をそのまま写す。BETWEEN は「下限 AND 上限」、プレースホルダは名前)。param_name には値を書かない(値は value に入れる)
 - group_by・order_by は下書きの apis[].group_by / order_by をそのまま写す(when があればそのまま残す)。X や空にしない

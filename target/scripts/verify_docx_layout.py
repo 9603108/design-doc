@@ -15,7 +15,7 @@ import zipfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
-from _config_loader import get_forbidden_terms_map
+from _config_loader import get_forbidden_terms_map, get_source_files
 
 W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 WP_NS = "http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing"
@@ -183,6 +183,28 @@ def check_forbidden_text(parts, feature):
     return issues
 
 
+# 本文に残っていたら作成途中と分かる文。後半2語は MAUI の設計書では正規の文なので対象外
+DRAFT_WORDS = ("埋め込みに失敗", "logging_call", "FRX", "BEX")
+DRAFT_WORDS_NON_MAUI = ("要確認", "(推定)", "（推定）")
+
+
+def check_draft_text(root, is_maui):
+    """docx 本文に作成途中の文が残っていないかを段落ごとに検査する。
+
+    WHY: 代替の文や仮の印が納品物に残るのを docx 生成後に止める。is_maui が None(見分けられない)なら
+    MAUI では対象外の語は WARN にする。呼出元: main()。
+    """
+    levels = {w_: "ERROR" for w_ in DRAFT_WORDS}
+    if not is_maui:
+        levels.update({w_: "WARN" if is_maui is None else "ERROR" for w_ in DRAFT_WORDS_NON_MAUI})
+    issues = []
+    for p in root.iter(w("p")):
+        text = "".join(t.text or "" for t in p.iter(w("t")))
+        issues.extend((level, f"docx 本文に作成途中の文 '{word}' が残っている: '{text[:40]}'")
+                      for word, level in levels.items() if word in text)
+    return issues
+
+
 def selftest():
     def doc(text):
         return ET.fromstring(
@@ -198,6 +220,12 @@ def selftest():
     assert find_intermediate(Path("/w/target/output/詳細設計書_POS会計レポート.docx")) == \
         Path("/w/target/intermediate/POS会計レポート.json")
     assert find_intermediate(Path("/w/target/output/other.docx")) is None
+    for text in ("図の埋め込みに失敗しました", "logging_call", "FRX1", "BEX", "要確認", "件数(推定)"):
+        assert [i[0] for i in check_draft_text(doc(text), False)] == ["ERROR"], text
+    assert check_draft_text(doc("商品を検索する"), False) == []
+    assert check_draft_text(doc("要確認（推定）"), True) == []
+    assert [i[0] for i in check_draft_text(doc("要確認"), None)] == ["WARN"]
+    assert [i[0] for i in check_draft_text(doc("FRX1"), True)] == ["ERROR"]
     print("selftest OK")
 
 
@@ -238,6 +266,9 @@ def main():
         all_issues.extend(check_initial_items_table(root, load_initial_items(inter)))
     # 禁止語の検査は機能名（中間JSON の名前）から設定を引く。docx 名から機能名が取れないときは飛ばす
     all_issues.extend(check_forbidden_text(parts, inter.stem if inter is not None else None))
+    is_maui = None if inter is None or not inter.exists() else \
+        any(str(s).lower().endswith(".xaml") for s in get_source_files(inter.stem))
+    all_issues.extend(check_draft_text(root, is_maui))
 
     errors = [i for i in all_issues if i[0] == "ERROR"]
     warns = [i for i in all_issues if i[0] == "WARN"]

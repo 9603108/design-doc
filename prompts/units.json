@@ -36,6 +36,8 @@
         "api_spec[].response_to_screen_mapping_none_reason",
         "api_spec[].error_patterns",
         "api_spec[].error_patterns_none_reason",
+        "api_spec[].flow",
+        "api_spec[].response_mapping_skip_events",
         "db_operations[].dataset_name",
         "db_operations[].remarks",
         "parameters_backend"
@@ -76,6 +78,7 @@
         "db_operations[].update_values",
         "db_operations[].transaction",
         "db_operations[].error_message_id",
+        "db_operations[].execute_when",
         "db_operations[].src"
       ]
     },

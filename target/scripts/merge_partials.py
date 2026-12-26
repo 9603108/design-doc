@@ -472,6 +472,11 @@ def build_initialization(events: list, screen_layout: dict, db_operations: list 
     elements = _elements_by_name(drafts)
     literal = literal_text_elements(drafts)  # 固定文の要素（文字列リテラルだけで決まるもの）
 
+    # 下書きの無い HTML の画面の判定。WHY: HTML の画面は下書きが無く JSX にも結べないので、S1 が確認した初期状態を採用し、
+    # 値の無い初期値は「空欄」と書く。出典(src)が .html の項目が1つでもあれば HTML の画面とみなす。
+    is_html = not drafts and any(str(s.get("file", "")).lower().endswith(".html")
+                                 for i in screen_layout.get("items", []) for s in i.get("src") or [] if isinstance(s, dict))
+
     items = []
     for sl_item in screen_layout.get("items", []):
         name = str(sl_item.get("item_name") or "").strip()
@@ -483,20 +488,23 @@ def build_initialization(events: list, screen_layout: dict, db_operations: list 
             active, visible = fact["active"], _VIS_LABEL[fact["visible"]]
         else:
             active, visible = _visibility(els, env)
-            # XAML は JSX の要素に結べない。S1 が確認した状態だけを採用する。
-            if not els and any(str(src.get("file", "")).lower().endswith(".xaml")
-                               for src in sl_item.get("src") or [] if isinstance(src, dict)):
-                if sl_item.get("initial_active") in ("活性", "非活性", "条件付き(式)"):
+            # XAML と HTML は JSX の要素に結べない。S1 が確認した状態だけを採用する。
+            if not els and (is_html or any(str(src.get("file", "")).lower().endswith(".xaml")
+                                           for src in sl_item.get("src") or [] if isinstance(src, dict))):
+                if sl_item.get("initial_active") in ("活性", "非活性", "条件付き", "条件付き(式)"):
                     active = sl_item["initial_active"]
-                if sl_item.get("initial_visible") in ("表示", "非表示", "条件付き(式)"):
+                if sl_item.get("initial_visible") in ("表示", "非表示", "条件付き", "条件付き(式)"):
                     visible = sl_item["initial_visible"]
+        initial = _initial_value(sl_item, states, options, els, env, fact)  # 事実（下書き）が無い項目だけ Blank
+        if is_html and initial == "Blank":
+            initial = "空欄"
         items.append({
             "no": len(items) + 1,
             "screen_no": sl_item.get("screen_no", ""),
             "item_name": sl_item.get("item_name", ""),
             "active": active,
             "visible": visible,
-            "initial_value": _initial_value(sl_item, states, options, els, env, fact),  # 事実（下書き）が無い項目だけ Blank
+            "initial_value": initial,
         })
 
     return {
@@ -786,6 +794,10 @@ def _selftest_initialization() -> int:
                                                   dict(xaml_item, initial_visible="不正")]}, [], [])["items"]
     assert (rows[0]["active"], rows[0]["visible"], rows[0]["initial_value"]) == ("非活性", "非表示", "1")
     assert rows[1]["visible"] == rows[2]["visible"] == "要確認"
+    # 下書きの無い HTML の画面: S1 の初期状態を使い、値の無い項目は「空欄」
+    html = build_initialization(events, {"items": [
+        {"item_name": "名前", "src": [{"file": "a.html"}], "initial_active": "条件付き", "initial_visible": "表示"}]}, [], [])["items"]
+    assert (html[0]["active"], html[0]["visible"], html[0]["initial_value"]) == ("条件付き", "表示", "空欄"), html
     bv = {i["item_name"]: (i["active"], i["visible"], i["initial_value"]) for i in bare["items"]}
     if bv["集計単位"] != ("要確認", "要確認", "Blank") or bv["CSV出力"] != ("要確認", "要確認", "Blank") or bare["db_operations_ref"] != []:
         print("[selftest NG] 下書き無しの初期処理")

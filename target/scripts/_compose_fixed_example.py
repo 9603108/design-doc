@@ -261,13 +261,19 @@ def _tsx_src(item):
 # 手順書(i5.4)の表と同じ字面。呼出元: _runtime_example(→ fill)。
 EXAMPLE_BY_TYPE = {"date": "2026-10-01", "amount": "1,234 円", "count": "123", "ratio": "12.3%", "code": "1", "name": "実行時の値"}
 
+# WHY: 名前の一部の語だけで型を決めると「印税フラグ」が金額に、「正味率フラグ」が率になる。語彙より先に、名前の末尾で決まる型を見る
+_FLAG_NAME = re.compile(r"(フラグ|区分)$")          # フラグ・区分は値が 1 つの記号
+_COUNT_NAME = re.compile(r"(数|数量|冊)$")          # 「累計売上数(冊)」は売上を含んでも金額でない
+_YEARMONTH = re.compile(r"年月(?!日)|(?i:yyyy[/-]?mm)(?![/-]?(?i:dd))")
+_DATE_FORMAT = re.compile(r"(?i)yyyy([/-]?)mm\1dd")  # 備考・書式の区切りに例示値の日付を合わせる
+
 # 項目名・format・data_type の語から型を決める語彙。上から順に当て、当たらなければ型が取れない(None=触らない)
 _TYPE_WORDS = (
     ("ratio", re.compile(r"率|割合|比率|%|％")),
     ("count", re.compile(r"数$|件数|点数|枚数|人数|数量")),
     ("amount", re.compile(r"金額|売上|単価|価格|原価|利益|税|残高|円")),
     ("date", re.compile(r"日付|年月|日$|yyyy|YYYY")),
-    ("code", re.compile(r"コード|番号|ID|code")),
+    ("code", re.compile(r"コード|番号|ID|code|No(?![a-z])")),
     ("name", re.compile(r"名$|名称|氏名|担当者|店舗|店名|顧客|得意先|取引先")),
 )
 _UNIT = re.compile(r"単位\s*[:：=]\s*([^\s,、。)）]+)")
@@ -287,12 +293,32 @@ def _runtime_example(item):
     if s is not None and literal_screen_text(s["file"], s["line_start"], s.get("line_end") or s["line_start"]):
         return None  # 出典の JSX が字面を決める欄はソースが正
     hay = " ".join(str(item.get(k) or "") for k in ("item_name", "format", "data_type"))
-    kind = next((k for k, rx in _TYPE_WORDS if rx.search(hay)), None)
+    name = re.sub(r"[（(][^（()）]*[）)]$", "", str(item.get("item_name") or ""))  # 末尾の「(冊)」等を外して末尾の語を見る
+    spec = f"{item.get('format') or ''} {item.get('remarks') or ''}"
+    if _FLAG_NAME.search(name):
+        return EXAMPLE_BY_TYPE["code"]
+    if _YEARMONTH.search(f"{name} {item.get('format') or ''}"):
+        m = re.search(r"(?i)yyyy([/-]?)mm", spec)
+        return f"2026{m.group(1) if m else ''}10"
+    kind = "count" if _COUNT_NAME.search(name) else next((k for k, rx in _TYPE_WORDS if rx.search(hay)), None)
     if kind is None:
         return None
+    length = str(item.get("length") or item.get("max_length") or "")
+    digits = int(length) if length.isdigit() else 0
     if kind == "count":
-        u = _UNIT.search(f"{item.get('format') or ''} {item.get('remarks') or ''}")
-        return EXAMPLE_BY_TYPE["count"] + (f" {u.group(1)}" if u else "")
+        u = _UNIT.search(spec)
+        n = EXAMPLE_BY_TYPE["count"]
+        return (n[:digits] if digits else n) + (f" {u.group(1)}" if u else "")  # 2桁の欄に3桁を出さない
+    if kind == "date":
+        m = _DATE_FORMAT.search(spec)
+        return EXAMPLE_BY_TYPE["date"].replace("-", m.group(1)) if m else EXAMPLE_BY_TYPE["date"]
+    if kind == "code":
+        if not digits:
+            m = re.search(r"(?<!整数)(?<!小数)(\d+)\s*桁", spec)
+            digits = int(m.group(1)) if m else 0
+        if digits == 6:
+            return "010101"  # 6桁の商品コードの見本(分類2桁ずつの形)
+        return EXAMPLE_BY_TYPE["code"].zfill(digits) if digits <= 20 else EXAMPLE_BY_TYPE["code"]
     return EXAMPLE_BY_TYPE[kind]
 
 
@@ -425,6 +451,17 @@ def _selftest():
             {"item_name": "日付で絞る", "item_type": "Button", "example": "絞る"},
             {"item_name": "店舗名", "item_type": "Link", "example": "店舗一覧"},
             {"item_name": "表示店名", "item_type": "ComboBox", "example": "- 全店 -"},  # 選択肢の字面を持つ ComboBox も触らない
+            {"item_name": "印税フラグ", "item_type": "Input", "example": "x"},
+            {"item_name": "正味率フラグ", "item_type": "Input", "example": "x"},
+            {"item_name": "累計売上数(冊)", "item_type": "Input", "example": "x"},
+            {"item_name": "結束数", "item_type": "Input", "example": "x", "length": "2"},
+            {"item_name": "初版支払年月", "item_type": "Input", "example": "x", "format": "YYYYMM"},
+            {"item_name": "商品コード", "item_type": "Input", "example": "x", "length": "6"},
+            {"item_name": "著者コード", "item_type": "Input", "example": "x", "remarks": "5桁にそろえる"},
+            {"item_name": "デジタル商品コード", "item_type": "Input", "example": "x", "length": "6"},
+            {"item_name": "有効期間の開始日", "item_type": "Calendar", "example": "x", "format": "YYYY/MM/DD"},
+            {"item_name": "本体価格", "item_type": "Input", "example": "x"},
+            {"item_name": "印税率", "item_type": "Input", "example": "x", "length": "5"},
         ]}}
         log = []
         fill(out, log)
@@ -449,6 +486,10 @@ def _selftest():
         assert ex["強調と続き"] == "旧", ex["強調と続き"]            # 強調要素で始まる範囲の後ろに文字が続くと、見出しの項目か本文の項目か決まらない
         assert ex["店名"] == "実行時の値" and ex["担当者名"] == "実行時の値", (ex["店名"], ex["担当者名"])
         assert ex["売上金額"] == "1,234 円" and ex["対象日付"] == "2026-10-01" and ex["点数"] == "123 点", ex
+        for k, v in (("印税フラグ", "1"), ("正味率フラグ", "1"), ("累計売上数(冊)", "123"), ("結束数", "12"), ("初版支払年月", "202610"),
+                     ("商品コード", "010101"), ("著者コード", "00001"), ("デジタル商品コード", "010101"), ("有効期間の開始日", "2026/10/01"),
+                     ("本体価格", "1,234 円"), ("印税率", "12.3%")):
+            assert ex[k] == v, (k, ex[k])
         assert ex["上段の数量"] == "123" and ex["下段の数量"] == "123" and ex["入荷数量"] == "123 ケース", ex
         # 入荷詳細の実例: 説明文を単位として取り込むと例示値の出典検査が警告する。
         from verify_vs_source import check_examples

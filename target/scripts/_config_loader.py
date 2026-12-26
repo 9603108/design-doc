@@ -541,15 +541,81 @@ def _auto_screen_structure(feature_name: str = None):
     }
 
 
+def _auto_process_structure(feature_name: str = None, max_cells: int = 8):
+    """screen_config に process_structure が無いとき、中間JSON のフロント処理から grid 形の spec を組む。
+
+    WHY: spec が無いと 2.1 が代替の文と処理の列挙になるため。形は compose_maui_design.diagram_specs と同じ
+    (画面表示 -> 初期表示 -> 操作の受付 -> 操作を並べた枠)。1枚で読める数に抑えるため、API を呼ぶ操作を
+    呼ぶバックエンドの組が同じものどうしで1枠にまとめ、max_cells 枠まで載せる。載せない操作があれば
+    reading_note に書く。MAUI は compose_maui_design が spec を書くので対象にしない。
+    接続: get_diagram_spec / get_all_diagram_ids から呼ぶ。作れなければ None(従来の代替)。
+    """
+    fn = resolve_feature_name(feature_name)
+    p = INTERMEDIATE_DIR / f"{fn}.json"
+    if not p.exists() or any(str(s).lower().endswith(".xaml") for s in get_source_files(fn)):
+        return None
+    data = json.loads(p.read_text(encoding="utf-8"))
+    fronts = data.get("front_processes") or []
+    if not fronts:
+        return None
+    names = {b.get("process_id"): b.get("name") for b in data.get("backend_processes") or []}
+    inits = [f for f in fronts if f.get("area") == "初期処理"] or fronts[:1]
+    ops = [f for f in fronts if f not in inits]
+    groups = {}
+    for f in ops:
+        called = tuple(dict.fromkeys(
+            names[s["backend_call"].get("backend_id") or s["backend_call"].get("backend_ref")]
+            for s in f.get("steps") or []
+            if (s.get("backend_call") or {}) and (s["backend_call"].get("backend_id") or s["backend_call"].get("backend_ref")) in names))
+        if called:
+            groups.setdefault(called, []).append(f["name"])
+    # API を呼ぶ操作が1つも無い画面は、先頭の操作を載せる
+    called_names = bool(groups)
+    if not called_names:
+        groups = {(f["name"],): [f["name"]] for f in ops[:max_cells]}
+    shown = list(groups.items())[:max_cells]
+    layout = data.get("screen_layout") or {}
+    screen = layout.get("screen_name") or load_screen_config(fn).get("screen_name") or fn
+    nodes = [{"id": "start", "label": f"{screen}の表示", "style": "start"},
+             # 層に並ぶ箱は改行を折り返せないので、初期処理は先頭の1件の名前だけを出す
+             {"id": "init", "label": inits[0]["name"], "style": "process"}]
+    edges = [{"from": "start", "to": "init"}]
+    cells = []
+    if shown:
+        nodes.append({"id": "accept", "label": "操作受付（待ち）", "style": "process"})
+        edges.append({"from": "init", "to": "accept"})
+    for i, (called, op_names) in enumerate(shown, 1):
+        label = op_names[:3] + ([f"ほか{len(op_names) - 3}件"] if len(op_names) > 3 else [])
+        nodes.append({"id": f"op{i}", "label": "\n".join(label), "style": "process"})
+        edges.append({"from": "accept", "to": f"op{i}"})
+        cells.append([f"op{i}"])
+        if called_names:
+            nodes.append({"id": f"be{i}", "label": "\n".join(called), "style": "data"})
+            edges.append({"from": f"op{i}", "to": f"be{i}"})
+            cells[-1].append(f"be{i}")
+    grid = {"grid": {"from": "accept", "columns": 1 if len(cells) == 1 else 2 if len(cells) <= 4 else 3,
+                     "cells": cells, "side": [], "return_label": "処理後: 受付へ戻る(画面残留時)"}} if cells else {}
+    note = "上図は画面の表示から操作の受付までの流れと、主な操作が呼ぶ処理を示します。"
+    if sum(len(v) for _, v in shown) < len(ops):
+        note += "画面内だけの操作は4章に記載します。"
+    return {"type": "flowchart", "title": "処理構成図", "doc_section": "§2.1",
+            "embed_size": {"width_px": 600, "height_px": 480}, "reading_note": note,
+            "spec": {"nodes": nodes, "edges": edges, **grid}}
+
+
+# spec が無くても中間JSON から組める図。呼出元: get_diagram_spec / get_all_diagram_ids
+_AUTO_DIAGRAMS = {"screen_structure": _auto_screen_structure, "process_structure": _auto_process_structure}
+
+
 def get_diagram_spec(diagram_id: str, feature_name: str = None) -> dict:
     """指定 diagram の spec（process_structure / screen_structure / ipo_flowchart）を返す。
 
     返り値の構造: {type, title, doc_section, embed_size, spec, [svg_layout]}
-    screen_structure だけは screen_config に無くても、中間JSON の screen_layout から自動生成して返す。
+    screen_structure と process_structure は screen_config に無くても、中間JSON から自動生成して返す。
     """
     diagrams = load_screen_config(feature_name).get("diagrams", {})
-    if diagram_id not in diagrams and diagram_id == "screen_structure":
-        auto = _auto_screen_structure(feature_name)
+    if diagram_id not in diagrams and diagram_id in _AUTO_DIAGRAMS:
+        auto = _AUTO_DIAGRAMS[diagram_id](feature_name)
         if auto:
             return auto
     if diagram_id not in diagrams:
@@ -558,10 +624,11 @@ def get_diagram_spec(diagram_id: str, feature_name: str = None) -> dict:
 
 
 def get_all_diagram_ids(feature_name: str = None) -> list:
-    """登録済み diagram_id の一覧を返す（screen_structure は未定義でも自動生成できれば末尾に加える）。"""
+    """登録済み diagram_id の一覧を返す（自動生成できる図は未定義でも末尾に加える）。"""
     ids = list(load_screen_config(feature_name).get("diagrams", {}).keys())
-    if "screen_structure" not in ids and _auto_screen_structure(feature_name):
-        ids.append("screen_structure")
+    for did, build in _AUTO_DIAGRAMS.items():
+        if did not in ids and build(feature_name):
+            ids.append(did)
     return ids
 
 
@@ -612,6 +679,20 @@ def selftest() -> int:
             assert labels == ["AR1 ヘッダ", "AR2 グリッド", "無番号"], labels
             notes = [c["note"] for c in children]
             assert notes == ["検索", "明細", ""], notes
+
+            # 処理構成図: フロント処理が無ければ作らない / API の組が同じ操作は1枠 / 画面内だけの操作は説明文へ
+            assert "process_structure" not in get_all_diagram_ids(fn), "フロント処理が無いのに処理構成図が出た"
+            call = lambda b: {"steps": [{"backend_call": {"backend_id": b}}]}
+            layout.update({
+                "backend_processes": [{"process_id": "BE1", "name": "検索API"}],
+                "front_processes": [{"name": "初期表示", "area": "初期処理", "steps": []},
+                                    {"name": "検索", **call("BE1")}, {"name": "再検索", **call("BE1")},
+                                    {"name": "クリア", "steps": []}]})
+            (Path(tmp) / f"{fn}.json").write_text(json.dumps(layout, ensure_ascii=False), encoding="utf-8")
+            assert "process_structure" in get_all_diagram_ids(fn)
+            ps = get_diagram_spec("process_structure", fn)
+            assert ps["spec"]["grid"]["cells"] == [["op1", "be1"]], ps["spec"]["grid"]
+            assert "4章" in ps["reading_note"]
 
             # id_scheme.json が読めないときは旧表記のまま（構成図の生成を止めない）
             ID_SCHEME_PATH = Path(tmp) / "no_such_id_scheme.json"

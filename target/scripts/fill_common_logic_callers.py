@@ -50,7 +50,7 @@ import sys
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))  # G17: python3 -I でも同じフォルダの import を通す
 from pathlib import Path
 
-from _config_loader import INTERMEDIATE_DIR, get_feature_name_from_argv, get_process_names_by_event_code
+from _config_loader import INTERMEDIATE_DIR, get_feature_name_from_argv, get_process_names_by_event_code, load_screen_config
 
 
 def _fr_id(fp):
@@ -254,7 +254,10 @@ def _index_module(tree):
         items.append((start, st.end_lineno, names, st))
     top = {n for _, _, names, _ in items for n in names}
     return [{"start": s, "end": e, "names": set(names),
-             "refs": {node.id for node in ast.walk(st) if isinstance(node, ast.Name)} & top}
+             "refs": {node.id for node in ast.walk(st) if isinstance(node, ast.Name)} & top,
+             # WHY: 範囲が文の一部だけを指すとき(振り分け関数の1分岐)に、範囲の中の参照だけを取り出すための行つきの参照と、定義の本体の頭の行
+             "line_refs": [(node.lineno, node.id) for node in ast.walk(st) if isinstance(node, ast.Name) and node.id in top],
+             "head": st.lineno}
             for s, e, names, st in items]
 
 
@@ -296,7 +299,8 @@ def _module_reach(cl, bid, idx, apis, cache):
             for it in items:
                 if _overlaps_lines(it, c.get("line_start", 0), c.get("line_end", 0)):  # fallback-ok: 行番号が欠けた出典は 0 で比べ、どの文とも重ならない
                     defined |= it["names"]
-        seeds = [it for it in items if _overlaps_lines(it, s.get("line_start", 0), s.get("line_end", 0))]  # fallback-ok: 同上
+        ls, le = s.get("line_start", 0), s.get("line_end", 0)  # fallback-ok: 同上
+        seeds = [it for it in items if _overlaps_lines(it, ls, le)]
         if not defined or not seeds:
             verdicts.append(None)
             continue
@@ -304,7 +308,14 @@ def _module_reach(cl, bid, idx, apis, cache):
         for it in items:
             for n in it["names"]:
                 by_name.setdefault(n, []).append(it)
-        reached, todo = set(), [n for it in seeds for n in it["names"]]
+        # WHY: action を振り分ける関数(lambda_handler)の1分岐が出典のとき、関数全体を起点にすると全分岐の参照先=全 BE の
+        # 共通ロジックに届く。定義を丸ごと含む範囲はその名前を、一部だけの範囲は範囲の中の文の参照だけを起点にする。
+        reached, todo = set(), []
+        for it in seeds:
+            if ls <= it["head"] and it["end"] <= le:
+                todo.extend(it["names"])
+            else:
+                todo.extend(n for line, n in it["line_refs"] if ls <= line <= le)
         while todo:
             n = todo.pop()
             if n in reached:
@@ -312,7 +323,8 @@ def _module_reach(cl, bid, idx, apis, cache):
             reached.add(n)
             for it in by_name.get(n, []):
                 todo.extend(it["refs"] - reached)
-        verdicts.append(bool(defined & reached))
+        # 範囲そのものが CL の出典と重なる(分岐の中に直接書かれた処理)ときも使っている
+        verdicts.append(bool(defined & reached) or _overlaps(cl.get("src"), [s]))
     if True in verdicts:
         return True
     if False in verdicts:
@@ -721,7 +733,12 @@ def _front_callers(cl, data, react_draft, idx, cache=None):
     return out
 
 
-def fill(data, pnames, log, draft=None, react_draft=None):
+def _abs_src(srcs, root):
+    """出典の並びの相対パスを project_root で解決した写しを返す(元は書き換えない)。呼出元: fill。"""
+    return [{**s, "file": os.path.join(root, s["file"])} if root and s.get("file") else s for s in srcs or []]
+
+
+def fill(data, pnames, log, draft=None, react_draft=None, project_root=None):
     """common_logic[] の used_by_processes_ids を埋める。draft は backend 下書き(logic_candidates・apis)、
     react_draft は react 下書き(ブラウザで動く CL の呼出元を引く。無ければ引かない)。
     結べなかった語は log に WARN を積む。"""
@@ -729,8 +746,14 @@ def fill(data, pnames, log, draft=None, react_draft=None):
     front_cache = {}
     # fallback-ok: 下書きが無いときは候補も本文も無い扱い(呼ぶ BE を絞れないので WARN が出る)
     draft = draft or {}
-    cands = draft.get("logic_candidates") or []  # fallback-ok: 同上
-    apis = draft.get("apis") or {}  # fallback-ok: 同上
+    meta = data.get("meta") or {}  # fallback-ok: meta が無ければ project_root は引数、HTML の画面ではない扱い
+    root = meta.get("project_root") or project_root
+    is_html = str(meta.get("source_html") or "").lower().endswith(".html")
+    cands = [{**c, "src": _abs_src(c.get("src"), root)} for c in draft.get("logic_candidates") or []]  # fallback-ok: 同上
+    # WHY: HTML の画面は backend 下書きが無いので、下書きに無い action は中間 JSON の api_spec[].src(action ごとの行範囲)を使う。
+    apis = {a["action"]: {"src": a["src"]} for a in data.get("api_spec") or [] if a.get("action") and a.get("src")}
+    apis.update(draft.get("apis") or {})  # fallback-ok: 同上
+    apis = {k: {**v, "src": _abs_src((v or {}).get("src"), root)} for k, v in apis.items()}  # fallback-ok: 中身の無い action は範囲なし
     cache = {}
     mod_cache = {}
     for cl in data.get("common_logic", []) or []:
@@ -763,7 +786,9 @@ def fill(data, pnames, log, draft=None, react_draft=None):
             # src は S1 が必ず書く(verify_partials が止める)ので、無いものには BE を足さない。
             log.append(f"[WARN] common_logic「{cl.get('name')}」は src が無いので呼ぶ BE を絞れない(BE を足さない)")
         elif "サーバー" in ro or "データベース" in ro:
-            keys = _keys_of_common(cl, cands)
+            # WHY: apis の出典と同じ基準(絶対パス)で比べる。書き戻す cl の src は変えない。
+            scl = {**cl, "src": _abs_src(cl.get("src"), root)}
+            keys = _keys_of_common(scl, cands)
             fallback_used = False
             for rid in list(resolved):
                 if rid not in idx["fr_by_id"]:
@@ -772,27 +797,30 @@ def fill(data, pnames, log, draft=None, react_draft=None):
                     if keys and _be_fits(bid, keys, idx, apis, cache):
                         resolved.append(bid)
                         continue
-                    reach = _module_reach(cl, bid, idx, apis, mod_cache)
+                    reach = _module_reach(scl, bid, idx, apis, mod_cache)
                     if reach is True:
                         resolved.append(bid)
                     elif reach is None and not keys:
-                        # WHY: 候補も出典の定義も無く、どの BE を呼ぶかを絞れないときだけ従来どおり全部足す
-                        resolved.append(bid)
+                        # WHY: 候補も出典の定義も無く、どの BE を呼ぶかを絞れない。HTML の画面は全部足すと無関係の BE が
+                        # 呼出元に並ぶので足さず S1 の語のままにする。それ以外は従来どおり全部足す。
+                        if not is_html:
+                            resolved.append(bid)
                         fallback_used = True
             if fallback_used:
-                log.append(f"[WARN] common_logic「{cl.get('name')}」は下書きの候補と行が重ならず、呼ぶ BE を絞れない(FR の BE を全部足す)")
+                how = "BE を足さず S1 の語のままにする" if is_html else "FR の BE を全部足す"
+                log.append(f"[WARN] common_logic「{cl.get('name')}」は下書きの候補と行が重ならず、呼ぶ BE を絞れない({how})")
             # WHY(2026-10-15 run18 差2): 上の鎖は S1 の used_in が結んだ FR から BE へ辿るだけで、その FR 以外が呼ぶ BE や、別の BE が
             # 同じ条件を使う(queries_pos.py の CL2 は list_pos_account_report の LIVE と list_pos_shops の直書き)ことを拾えなかった。
             # 全 BE を、この CL の出典を使うと判る場合(上の(a)(b)か、CL の出典の行が BE のソース範囲の中にある)だけ足す。
             # 判らないときの「全部足す」退避はここでは使わない(別の BE まで入る誤りを増やさない)。
-            gkeys = keys + _const_text_keys(cl, mod_cache)
+            gkeys = keys + _const_text_keys(scl, mod_cache)
             for bid in sorted(idx["be_ids"], key=lambda b: (len(b), b)):
                 if bid in resolved:
                     continue
                 action = idx["be_action"].get(bid)
                 brange = (apis.get(action) or {}).get("src")  # fallback-ok: action が無い BE は範囲なし(重なりなしと扱う)
-                if (gkeys and _be_fits(bid, gkeys, idx, apis, cache)) or _overlaps(cl.get("src"), brange) \
-                        or _module_reach(cl, bid, idx, apis, mod_cache) is True:
+                if (gkeys and _be_fits(bid, gkeys, idx, apis, cache)) or _overlaps(scl["src"], brange) \
+                        or _module_reach(scl, bid, idx, apis, mod_cache) is True:
                     resolved.append(bid)
             # WHY(run18 差2): CL を使う BE は、その BE を呼ぶ FR も呼出元。S1 の used_in が一部の FR の名前しか書かなくても、
             # BE の呼出元(FR の steps の backend_call)と同じ集合を機械で入れる(検査 verify_intermediate.check_cl_callers_cover_be が照合する)
@@ -1293,6 +1321,39 @@ def _selftest_front_init():
         fill(data, pn, [], {}, rd)
         assert json.dumps(data, ensure_ascii=False, sort_keys=True) == before
     print("[selftest OK] fill_common_logic_callers front init")
+    _selftest_no_draft()
+
+
+def _selftest_no_draft():
+    """下書き無し(HTML の画面): api_spec の行範囲(相対パス)だけで、振り分け関数の分岐から使う BE を絞る。"""
+    import tempfile
+    with tempfile.TemporaryDirectory() as tmp:
+        (Path(tmp) / "h.py").write_text("\n".join([
+            "def check(v):", "    return v", "def save(v):", "    return check(v)", "def find(v):", "    return v",
+            "def handler(a):", "    if a == 's':", "        return save(a)", "    if a == 'f':", "        return find(a)",
+        ]) + "\n", encoding="utf-8")
+
+        def rng(a, b):
+            return {"file": "h.py", "line_start": a, "line_end": b}
+        data = {
+            "meta": {"source_html": "x.html"},
+            "api_spec": [{"action": "s", "src": [rng(3, 4), rng(8, 9)]}, {"action": "f", "src": [rng(5, 6), rng(10, 11)]}],
+            "front_processes": [
+                {"process_id": "FR1", "name": "保存", "steps": [{"kind": "backend_call", "backend_call": {"backend_id": "BE1"}},
+                                                        {"kind": "backend_call", "backend_call": {"backend_id": "BE2"}}]},
+                {"process_id": "FR2", "name": "検索", "steps": [{"kind": "backend_call", "backend_call": {"backend_id": "BE2"}}]},
+            ],
+            "backend_processes": [{"process_id": "BE1", "endpoint": {"action": "s"}}, {"process_id": "BE2", "endpoint": {"action": "f"}}],
+            "common_logic": [{"name": "CHK", "used_in": ["保存"], "runs_on": "サーバー", "src": [rng(1, 2)]},
+                             {"name": "NONE", "used_in": ["保存"], "runs_on": "サーバー", "src": [{"file": "no.py", "line_start": 1, "line_end": 1}]}],
+        }
+        log = []
+        fill(data, {}, log, project_root=tmp)
+        got = [c["used_by_processes_ids"] for c in data["common_logic"]]
+        assert got == [["FR1", "BE1"], ["FR1"]], got
+        assert len(log) == 1 and "NONE" in log[0], log
+        assert data["common_logic"][0]["src"][0]["file"] == "h.py"
+    print("[selftest OK] fill_common_logic_callers no draft")
 
 
 def main():
@@ -1311,7 +1372,7 @@ def main():
     react_draft = json.loads(react_path.read_text(encoding="utf-8")) if react_path.exists() else {}
     data = json.loads(path.read_text(encoding="utf-8"))
     log = []
-    fill(data, get_process_names_by_event_code(feat), log, draft, react_draft)
+    fill(data, get_process_names_by_event_code(feat), log, draft, react_draft, load_screen_config(feat).get("project_root"))
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     for line in log:
         print(line, file=sys.stderr)

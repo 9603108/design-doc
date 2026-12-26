@@ -237,6 +237,7 @@
 - `items[].area_ref`: その項目が属する `areas[].area_no` への参照
 - `items[].item_type`: `Label` / `Input` / `Calendar` / `TimePicker` / `Checkbox` / `RadioButton` / `FileUpload` / `TextArea` / `ComboBox` / `Button` / `Grid` / `Link`
 - `items[].event_code`: イベントが紐づく場合のみ。`events[].event_code` と一致すること
+- `items[].initial_active`(活性/非活性/条件付き)・`items[].initial_visible`(表示/非表示/条件付き)・`items[].initial_value`（任意）: 下書きの無い HTML の画面と XAML の画面で、初期処理の表に使う。HTML の画面で値の無い項目は「空欄」と出る
 - `items[].example`（string、任意。フェーズB施策B3で新設）: 画面項目の入力例・表示例（例: 「2026/07」「山田太郎」）。追加のみで既存フィールドへの影響なし。固定文言はソースの文字列そのまま、実行時に決まる値は具体値を書かず書式を `{名前}` の穴で書く（例: `{金額} 円`、`{件数} 点 {金額} 円`）。example の `{名前}` は正式な書き方で、verify_intermediate の「未展開の穴」ERROR の対象外（他の欄の `{名前}`・`〈` は従来どおり ERROR）。docx の例示値列にはそのまま出る
 
 **画面用語の権威ソース:**
@@ -733,6 +734,7 @@ INSERT/UPDATE/DELETE の場合:
 ```
 
 - `id`: 内部参照キー。`event_processes[].db_operations_ref` から参照
+- `execute_when`（任意、文字列）: その DB 操作を実行する条件。無ければ無条件。`backend_processes[].processing[].db_op_detail.execute_when` に写る
 - `group_by[]`(任意): `{ logical_table, logical_column, when? }`。`when` は分岐で変わるときの条件(例: `group = register`)。docx の DB 問合せに「グルーピング」の表で出る
 - `aggregate[]`(任意): `{ function, target, filter, over, alias, scope }`。`over` はウィンドウ関数だけ(`{partition_by[], order_by[]}`)、`scope` は `main` か `cte <名前>`。docx に「集計」の表で出る(ウィンドウは範囲の欄に `ウィンドウ(PARTITION BY …)`)。値の無い欄は null も空文字も書かず欄ごと省く(合成が null・空文字の欄を消す。空であることに意味がある example・initial_value・default・value・physical_column の空文字は残す)
 - `order_by[]`: `{ priority, logical_table, logical_column, direction, when? }`。docx に「並び順」の表で出る。`migrate_v17_to_v18.py` は group_by・aggregate・having・aliases・order_by を `backend_processes[].processing[].db_op_detail` へそのまま写す
@@ -881,6 +883,12 @@ SPA構成時のみ。詳細は 12_API仕様.md 参照。`related_db_operations` 
 `error_patterns[]`（`{condition, status_code}` の配列。`message_id` は任意（メッセージ番号の無い 401・403・404・409 は付けない）、`display` も任意（画面に出す文）。`message_id` が無い行は `status_code`（整数）と `condition`（非空）が必須）を Phase 1 で書くと、Phase 4 の `migrate_v17_to_v18.py` が `backend_processes[].error_patterns` へ写す。空なら verify_intermediate.py が ERROR。本当にエラーを返さない API は `error_patterns_none_reason`（文字列）に理由を書く（これも写る）。
 
 `error_code`（任意、文字列、v55 で新設）: API が返すエラー code（例: `validation_error` / `internal_error`）。書かなければ、下書き `common_errors` の `code_default` を `_units.py` の `_fill_error_codes` が全行に入れる（status が数値、または式の中の既定の数値と一致する行）。`condition` に「。code=…」を書かない。`messages[].code`（MSE の ID）とは別の欄で、docx のエラー表の「エラー code」列に出る。
+
+`flow`（任意、文字列の配列）: サーバー側の処理の順（ロック確認、入力検査、書き込みなしの戻り、確定と取り消し、監査、キャッシュ削除など）。1要素1文。`backend_processes[].flow` に写る。
+
+`response_mapping_skip_events`（任意、イベントコードの配列）: イベントコードは `events[].legacy_event_code` の値で書く。書くと、そのイベントで起動するフロント処理には、この API の応答の画面への写し行（response_mapping）を入れない。書かなければ、すべての呼出元に入る。
+
+`error_patterns[].message_id` と `messages[].emitted_by_api` は、空なら合成の `_compose_message_links.py` が `display` と `message` の一致で埋める（2件以上に当たるときは埋めず WARN）。
 
 `name`（任意、文字列）: 処理名。あれば `backend_processes[].name` になり、`description` はそのまま `overview` になる。無ければ `description` の1文目が name、2文目以降（無ければ description 全体）が overview になる。
 

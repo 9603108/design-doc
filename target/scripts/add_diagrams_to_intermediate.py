@@ -77,7 +77,9 @@ def build_diagram_spec(diagram_id: str, feature_name: str) -> dict:
         "html_path": str(DIAGRAMS_DIR / f"{file_stem}.html"),
         "svg_path":  str(DIAGRAMS_DIR / f"{file_stem}.svg"),
         "png_path":  str(DIAGRAMS_DIR / f"{file_stem}.png"),
-        "embed_size": src.get("embed_size", {"width_px": 600, "height_px": 480})
+        "embed_size": src.get("embed_size", {"width_px": 600, "height_px": 480}),
+        # generate_docx.js が図の下の説明文に使う(無ければ図種ごとの既定文)
+        **({"reading_note": src["reading_note"]} if src.get("reading_note") else {}),
     }
 
 

@@ -29,6 +29,7 @@ v39 で各 F00X / B00X の steps に観測点ログ step を直書きしたた�
 - 冪等性: 既に kind='logging_call' な step がある場合は重複挿入しない
 - project_config.json が空ならスキル汎用性確保のためスキップ
 """
+import copy
 import json
 import sys
 from pathlib import Path
@@ -37,7 +38,7 @@ from pathlib import Path
 # 汎用化: sys.argv[1] / FEATURE_NAME 環境変数対応のため get_feature_name_from_argv 経由化
 import sys
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))  # G17: python3 -I でも同じフォルダの import を通す
-from _config_loader import get_feature_name_from_argv, get_logging_spec, format_id, get_id_prefix
+from _config_loader import get_feature_name_from_argv, get_logging_spec, format_id
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent.parent
@@ -73,8 +74,6 @@ def _build_common_logging_processes(op_map: dict, op_4_subs: list) -> list:
             "triggered_when": triggered_when,
             "recorded_fields": required_fields + (op.get("optional_fields", []) or []),
             "captures": captures,
-            # v50.5: 旧形式 F00X / B00X ハードコードを id_scheme.json 経由で動的化（generate_docx.js getCategoryPrefix と同方針）
-            "called_by": f"各 {get_id_prefix('front_process')}X / {get_id_prefix('backend_process')}X の steps から logging_call kind で呼出される",
             "_meta": {
                 "trigger_function": op.get("trigger_function", ""),
                 "module_path": op.get("module_path", ""),
@@ -101,8 +100,6 @@ def _build_common_logging_processes(op_map: dict, op_4_subs: list) -> list:
             "parent_call_id": parent_call_id,
             "recorded_fields": sub.get("required_fields", []) or [],
             "captures": sub.get("captures", []) or [],
-            # v50.5: 旧形式 B00X ハードコードを id_scheme.json 経由で動的化
-            "called_by": f"{get_id_prefix('backend_process')}X の processing から、対応する業務処理 step（DB-TX 境界 / SQL実行 / キャッシュ操作 / 監査イベント / 外部サービス呼出 / 認可チェック）の前後で呼出される",
             "_meta": {
                 "trigger_function": sub.get("trigger_function", ""),
                 "module_path": sub.get("module_path", ""),
@@ -143,6 +140,46 @@ def _strip_old_logging_steps(steps: list) -> list:
     return [s for s in (steps or []) if s.get("kind") not in ("logging", "logging_call")]
 
 
+def _front_event_codes(data: dict) -> dict:
+    """フロント処理 ID → その処理を起動するイベントの event_code の集合。
+
+    WHY: project_config の観測点の event_codes / position_by_event は event_code で書くが、front_processes は
+    event_code を持たないので trigger_groups から引く。呼出元: insert_logging_calls_into_front_processes。
+    """
+    # 再実行した中間 JSON は trigger の event_code が event_ref に変わっているので events[] から戻す
+    by_no = {e.get("no"): e.get("legacy_event_code") or e.get("event_code") for e in data.get("events", []) or []}
+    codes = {}
+    for group in data.get("trigger_groups", []) or []:
+        for t in group.get("triggers", []) or []:
+            code = t.get("event_code") or by_no.get(t.get("event_ref"))
+            called = list(t.get("front_refs") or t.get("calls") or [])
+            called += [d.get("then_call") for d in t.get("dispatch", []) or []]
+            for pid in called:
+                if code and pid:
+                    codes.setdefault(pid, set()).add(code)
+    return codes
+
+
+def _fill_called_by(data: dict, id_map: dict):
+    """観測点ログ処理の called_by(docx の「呼出元」)を、呼出を入れ終えた処理の番号で書く。
+
+    id_map: 現在の ID → 後段の apply_id_scheme.py が振る ID。WHY: 文の中の番号は後段で置き換わらないので、
+    振り直し後の番号を先に書く。呼出元: main(呼出 step を入れた後)。
+    """
+    processes = [(p, p.get("steps")) for p in data.get("front_processes", []) or []]
+    processes += [(p, p.get("processing")) for p in data.get("backend_processes", []) or []]
+    for log in data.get("common_logging_processes", []) or []:
+        users = [f"[{id_map.get(p.get('process_id'), p.get('process_id'))}]" for p, steps in processes
+                 if any(s.get("logging_ref") == log["process_id"] for s in steps or [])]
+        when = log.get("triggered_when")
+        if users:
+            log["called_by"] = "".join(users)
+        elif when:
+            log["called_by"] = f"処理の手順からは呼び出さず、{when}に共通の仕組みで記録する"
+        else:
+            log["called_by"] = "処理の手順からは呼び出さず、共通の仕組みで記録する"
+
+
 def insert_logging_calls_into_front_processes(data: dict, op_map: dict):
     """front_processes の各 F00X.steps から既存ログ step を除去し、観測点呼出 step を挿入。
 
@@ -151,29 +188,37 @@ def insert_logging_calls_into_front_processes(data: dict, op_map: dict):
     - backend_call kind の各 step 前に [L2] フロント→送信記録、後に [L6] フロント←受信記録
     - screen_update kind の最後の step 後に [L7] フロント処理記録
     - 末尾は何も挿入しない（[L8] は audit-logger 側、F00X からは直接呼ばない）
+    - 観測点に event_codes があれば、そのイベントの処理にだけ入れる。position_by_event が "end" のイベントの処理では末尾に入れる
     """
     count = 0
+    codes_by_front = _front_event_codes(data)
     for fp in data.get("front_processes", []) or []:
         # 既存 logging step を全削除（冪等性）
         steps = _strip_old_logging_steps(fp.get("steps", []) or [])
         new_steps = []
+        codes = codes_by_front.get(fp.get("process_id"), set())
+        # この処理に入れる観測点。event_codes の無い観測点は全部の処理に入れる
+        ops = {n: op for n, op in op_map.items() if not op.get("event_codes") or codes & set(op["event_codes"])}
+        tail = []
         # v43: id_scheme.json 経由で呼出 ID 生成（旧ハードコード "L1"/"L2"/"L6"/"L7" 廃止）
-        # [LN] フロント操作記録 呼出（先頭）
-        if 1 in op_map:
-            new_steps.append(_build_logging_call_step(format_id("logging", 1), 1, op_map[1].get("label", "")))
+        # [LN] フロント操作記録 呼出（先頭。position_by_event が end のイベントは末尾）
+        if 1 in ops:
+            call = _build_logging_call_step(format_id("logging", 1), 1, ops[1].get("label", ""))
+            at_end = any((ops[1].get("position_by_event") or {}).get(c) == "end" for c in codes)
+            (tail if at_end else new_steps).append(call)
         last_screen_update_idx = None
         for s in steps:
             kind = s.get("kind", "")
-            if kind == "backend_call" and 2 in op_map:
-                new_steps.append(_build_logging_call_step(format_id("logging", 2), 2, op_map[2].get("label", "")))
+            if kind == "backend_call" and 2 in ops:
+                new_steps.append(_build_logging_call_step(format_id("logging", 2), 2, ops[2].get("label", "")))
             new_steps.append(s)
-            if kind == "backend_call" and 6 in op_map:
-                new_steps.append(_build_logging_call_step(format_id("logging", 6), 6, op_map[6].get("label", "")))
+            if kind == "backend_call" and 6 in ops:
+                new_steps.append(_build_logging_call_step(format_id("logging", 6), 6, ops[6].get("label", "")))
             if kind == "screen_update":
                 last_screen_update_idx = len(new_steps) - 1
-        if last_screen_update_idx is not None and 7 in op_map:
-            new_steps.insert(last_screen_update_idx + 1, _build_logging_call_step(format_id("logging", 7), 7, op_map[7].get("label", "")))
-        fp["steps"] = _renumber(new_steps)
+        if last_screen_update_idx is not None and 7 in ops:
+            new_steps.insert(last_screen_update_idx + 1, _build_logging_call_step(format_id("logging", 7), 7, ops[7].get("label", "")))
+        fp["steps"] = _renumber(new_steps + tail)
         count += 1
     return count
 
@@ -286,6 +331,10 @@ def main():
     front_count = insert_logging_calls_into_front_processes(data, op_map)
     back_count = insert_logging_calls_into_backend_processes(data, op_map, op_4_subs, logging_spec.get("sub_label_by_kind"))
 
+    # 3. 呼出元の文。番号は次の段の apply_id_scheme.py と同じ採番を複製に当てて先に求める
+    from apply_id_scheme import build_id_mapping
+    _fill_called_by(data, build_id_mapping(copy.deepcopy(data))[1])
+
     with intermediate_json.open("w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
 
@@ -294,5 +343,27 @@ def main():
     print(f"[OK] 保存先: {intermediate_json}")
 
 
+def selftest():
+    """event_codes・position_by_event・呼出元の文の当たりと外れ。呼出元: --selftest。"""
+    data = {
+        "events": [{"no": "EV6", "legacy_event_code": "EV05"}],
+        "trigger_groups": [{"triggers": [{"event_code": "EV10", "calls": ["F001"]}, {"event_ref": "EV6", "calls": ["F002"]},
+                                        {"event_code": "EV12", "calls": ["F003"]}]}],
+        "front_processes": [{"process_id": p, "steps": [{"kind": "state_update"}]} for p in ("F001", "F002", "F003")],
+    }
+    op = {"no": 1, "event_codes": ["EV10", "EV05"], "position_by_event": {"EV05": "end"}}
+    insert_logging_calls_into_front_processes(data, {1: op})
+    kinds = [[s["kind"] for s in f["steps"]] for f in data["front_processes"]]
+    assert kinds == [["logging_call", "state_update"], ["state_update", "logging_call"], ["state_update"]], kinds
+    insert_logging_calls_into_front_processes(data, {1: {"no": 1}})
+    assert all(f["steps"][0]["kind"] == "logging_call" for f in data["front_processes"]), data
+    used, unused = format_id("logging", 1), format_id("logging", 8)
+    data["common_logging_processes"] = [{"process_id": used}, {"process_id": unused, "triggered_when": "確定後"}]
+    _fill_called_by(data, {"F001": "FR1", "F002": "FR2"})
+    got = [c["called_by"] for c in data["common_logging_processes"]]
+    assert got == ["[FR1][FR2][F003]", "処理の手順からは呼び出さず、確定後に共通の仕組みで記録する"], got
+    print("[selftest OK] apply_logging_steps")
+
+
 if __name__ == "__main__":
-    main()
+    selftest() if "--selftest" in sys.argv else main()

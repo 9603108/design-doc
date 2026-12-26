@@ -1003,6 +1003,8 @@ def build_backend_processes(api_spec: list, db_operations: list) -> tuple:
                     "subqueries": db_op.get("subqueries", []),
                     "remarks": db_op.get("remarks", ""),
                     "error_message_id": db_op.get("error_message_id", ""),
+                    # この DB 操作を実行する条件(無条件なら空)。api 側の処理条件を docx の材料へ届ける
+                    "execute_when": db_op.get("execute_when", ""),
                     "src": db_op.get("src", [])  # ソース出典(A3)。合成の _fill_src が付けた値を落とさず届ける
                 }
             })
@@ -1039,6 +1041,8 @@ def build_backend_processes(api_spec: list, db_operations: list) -> tuple:
                 "params": api.get("request_params", []) or []
             },
             "processing": processing,
+            # サーバー側の処理の順(api_spec[].flow。1要素1文)を写す
+            "flow": api.get("flow", []) or [],
             "response_spec": {
                 "pattern": api.get("response_pattern", ""),
                 "schema": api.get("response_schema", {}),
