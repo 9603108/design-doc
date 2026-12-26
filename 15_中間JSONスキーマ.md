@@ -735,6 +735,11 @@ INSERT/UPDATE/DELETE の場合:
 
 - `id`: 内部参照キー。`event_processes[].db_operations_ref` から参照
 - `execute_when`（任意、文字列）: その DB 操作を実行する条件。無ければ無条件。`backend_processes[].processing[].db_op_detail.execute_when` に写る
+- `order_by_note`（任意、文字列）: 並び順の説明と取得件数(LIMIT・OFFSET)。docx では並び順の表の下の段落に出す。`order_by[].when` は、並べ替えそのものに条件があるときだけ書く
+- screen_config の `example_overrides`: `{項目名: 例示値}`。書いてあれば、その項目の例示値は型の見本値より優先する(例示値の出典の検査も通す)
+- project_config の `logging.observation_points[].position_by_event`: 値は `"end"` か `{"after": "手順の文の一部"}`。後者はその文を含む手順の直後に入れる(当たらないときは ERROR)
+- フロント受信記録の観測点は、API 実行の直後、画面項目マッピングの前に入れる
+- project_config の `step_kind_keywords`: `branch`・`calculation` のほか `screen_update`(画面更新)・`state_update`(状態更新)などの種別の語を書ける
 - `group_by[]`(任意): `{ logical_table, logical_column, when? }`。`when` は分岐で変わるときの条件(例: `group = register`)。docx の DB 問合せに「グルーピング」の表で出る
 - `aggregate[]`(任意): `{ function, target, filter, over, alias, scope }`。`over` はウィンドウ関数だけ(`{partition_by[], order_by[]}`)、`scope` は `main` か `cte <名前>`。docx に「集計」の表で出る(ウィンドウは範囲の欄に `ウィンドウ(PARTITION BY …)`)。値の無い欄は null も空文字も書かず欄ごと省く(合成が null・空文字の欄を消す。空であることに意味がある example・initial_value・default・value・physical_column の空文字は残す)
 - `order_by[]`: `{ priority, logical_table, logical_column, direction, when? }`。docx に「並び順」の表で出る。`migrate_v17_to_v18.py` は group_by・aggregate・having・aliases・order_by を `backend_processes[].processing[].db_op_detail` へそのまま写す

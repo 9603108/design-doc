@@ -22,6 +22,7 @@ WHY: 固定文の例示値は、画面に出る字面そのものが正解で、
   既に同じ字面なら触らない(冪等)。
 """
 import html
+import os
 import re
 import sys
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))  # G17: python3 -I でも同じフォルダの import を通す
@@ -283,10 +284,27 @@ _UNIT = re.compile(r"単位\s*[:：=]\s*([^\s,、。)）]+)")
 _VALUE_ITEM_TYPES = ("Input", "Calendar", "TextArea")
 
 
-def _runtime_example(item):
+def _overrides(feature=None):
+    """screen_config の example_overrides({項目名: 例示値})。機能名は引数、無ければ環境変数 FEATURE_NAME。
+    WHY: 案件で決めた例示値は型の見本値やソースの字面より優先する。設定が無ければ空(見本値の決まりだけで動く)。
+    呼出元: fill・verify_vs_source.check_examples(少なくともこの2つ。同じ設定を読むので合成と検査が揃う)。"""
+    from _config_loader import get_config_path, load_screen_config
+    feat = feature or os.environ.get("FEATURE_NAME")
+    if not feat or not get_config_path(feat).exists():
+        return {}
+    return load_screen_config(feat).get("example_overrides") or {}
+
+
+def _end_date(name, example):
+    """名前に「終了」を含む日付の例示値は年末にする(区切りは example に合わせる)。開始側と同じ日付にならないようにするため。"""
+    return re.sub(r"(?<=2026)([/-]?)10\1(01)", r"\g<1>12\g<1>31", example) if "終了" in name else example
+
+
+def _runtime_example(item, html_screen=False):
     """項目1件の、ソースに根拠が無い例示値の見本値(EXAMPLE_BY_TYPE)。根拠がある・型が取れない・Label・固定文言は None(触らない)。
     根拠の有無は screen_text 系の既存の判定(literal_screen_text が字面を決められたか)で決め、新しい判定を重ねない。
-    呼出元: fill。個数の単位は項目の format・remarks の「単位: ○」から付ける(無ければ数値だけ)。"""
+    呼出元: fill。個数の単位は項目の format・remarks の「単位: ○」から付ける(無ければ数値だけ)。
+    html_screen(.tsx/.jsx の src が無い画面)では、備考に単位が書いてある入力欄の例示値に単位を付けない(画面の欄に単位は出ない)。"""
     if item.get("item_type") not in _VALUE_ITEM_TYPES or item.get("format") == "固定文言":
         return None  # 値1つが入る欄の型だけが対象。Label・Grid・Checkbox・RadioButton・Button・Link と、画面のソースが描く固定の文字は触らない
     s = _tsx_src(item)
@@ -295,23 +313,24 @@ def _runtime_example(item):
     hay = " ".join(str(item.get(k) or "") for k in ("item_name", "format", "data_type"))
     name = re.sub(r"[（(][^（()）]*[）)]$", "", str(item.get("item_name") or ""))  # 末尾の「(冊)」等を外して末尾の語を見る
     spec = f"{item.get('format') or ''} {item.get('remarks') or ''}"
+    bare = html_screen and "単位" in str(item.get("remarks") or "")
+    length = str(item.get("length") or item.get("max_length") or "")
+    digits = int(length) if length.isdigit() else 0
     if _FLAG_NAME.search(name):
-        return EXAMPLE_BY_TYPE["code"]
+        return EXAMPLE_BY_TYPE["code"].zfill(digits if digits <= 20 else 0)  # 2桁以上の区分は桁数に合わせる
     if _YEARMONTH.search(f"{name} {item.get('format') or ''}"):
         m = re.search(r"(?i)yyyy([/-]?)mm", spec)
         return f"2026{m.group(1) if m else ''}10"
     kind = "count" if _COUNT_NAME.search(name) else next((k for k, rx in _TYPE_WORDS if rx.search(hay)), None)
     if kind is None:
         return None
-    length = str(item.get("length") or item.get("max_length") or "")
-    digits = int(length) if length.isdigit() else 0
     if kind == "count":
-        u = _UNIT.search(spec)
+        u = None if bare else _UNIT.search(spec)
         n = EXAMPLE_BY_TYPE["count"]
         return (n[:digits] if digits else n) + (f" {u.group(1)}" if u else "")  # 2桁の欄に3桁を出さない
     if kind == "date":
         m = _DATE_FORMAT.search(spec)
-        return EXAMPLE_BY_TYPE["date"].replace("-", m.group(1)) if m else EXAMPLE_BY_TYPE["date"]
+        return _end_date(name, EXAMPLE_BY_TYPE["date"].replace("-", m.group(1)) if m else EXAMPLE_BY_TYPE["date"])
     if kind == "code":
         if not digits:
             m = re.search(r"(?<!整数)(?<!小数)(\d+)\s*桁", spec)
@@ -319,16 +338,30 @@ def _runtime_example(item):
         if digits == 6:
             return "010101"  # 6桁の商品コードの見本(分類2桁ずつの形)
         return EXAMPLE_BY_TYPE["code"].zfill(digits) if digits <= 20 else EXAMPLE_BY_TYPE["code"]
-    return EXAMPLE_BY_TYPE[kind]
+    v = EXAMPLE_BY_TYPE[kind]
+    if kind == "ratio":
+        m = re.search(r"0\.(0+)", str(item.get("format") or ""))
+        if m:
+            v = f"{12.3:.{len(m.group(1))}f}%"  # 書式の小数の桁に合わせる
+    return v.replace(" 円", "").replace("%", "") if bare else v
 
 
 def fill(out, log):
     """screen_layout.items のうち Label の example を、出典 src の JSX が描く字面に直す。決まらない項目は触らない。"""
     items = [x for x in ((out.get("screen_layout") or {}).get("items") or []) if isinstance(x, dict)]  # fallback-ok: 画面項目を持たない断片の合成では何もしない
     cache, done, skipped = {}, [], []
+    overrides = _overrides()
+    html_screen = not any(str(s.get("file") or "").endswith((".tsx", ".jsx"))
+                          for x in items for s in (x.get("src") if isinstance(x.get("src"), list) else [x.get("src")]) if isinstance(s, dict))
     for it in items:
+        if it.get("item_name") in overrides:
+            new = str(overrides[it["item_name"]])
+            if it.get("example") != new:
+                log.append(f"[例示値] {it.get('item_name')} の例示値を screen_config の example_overrides「{new}」にする")
+                it["example"] = new
+            continue
         if it.get("item_type") != "Label":
-            new = _runtime_example(it)  # G31: Label 以外の、実行時のデータが入る欄を型ごとの見本値にそろえる
+            new = _runtime_example(it, html_screen)  # G31: Label 以外の、実行時のデータが入る欄を型ごとの見本値にそろえる
             old = str(it.get("example") or "")
             if new is not None and old != new:
                 it["example"] = new
@@ -336,6 +369,12 @@ def fill(out, log):
             continue
         s = _tsx_src(it)
         if s is None:
+            # HTML の画面の表示専用の日付(一覧の終了日など)も、開始側と違う例にする
+            old = str(it.get("example") or "")
+            new = _end_date(str(it.get("item_name")), old)
+            if html_screen and it.get("data_type") == "日付" and new != old:
+                it["example"] = new
+                log.append(f"[例示値] {it.get('item_name')} の例示値「{old}」を「{new}」にする(終了側の日付)")
             continue
         f = str(s["file"])
         if f not in cache:
@@ -514,6 +553,38 @@ def _selftest():
         # 要素が閉じた後のコード(閉じ括弧・セミコロン)は字面に入れない
         code = "const A = (\n  <b>終わり</b>\n);\nexport default A;\n"
         assert screen_text(code, 2, 4) == ("終わり", []), screen_text(code, 2, 4)
+    # HTML の画面(.tsx/.jsx の src が無い): 単位なし・区分の桁・小数の桁・終了日・example_overrides(当たりと外れ)
+    import _config_loader
+    out = {"screen_layout": {"items": [
+        {"item_name": "商品区分", "item_type": "Input", "example": "x", "length": "2"},
+        {"item_name": "本体価格", "item_type": "Input", "example": "x", "remarks": "単位は円(税抜)"},
+        {"item_name": "原価", "item_type": "Input", "example": "x"},
+        {"item_name": "配分率", "item_type": "Input", "example": "x", "format": "0.0000", "remarks": "単位は%"},
+        {"item_name": "終了日", "item_type": "Calendar", "example": "x", "format": "YYYY/MM/DD"},
+        {"item_name": "一覧の終了日", "item_type": "Label", "example": "2026/10/01", "data_type": "日付"},
+        {"item_name": "一覧の開始日", "item_type": "Label", "example": "2026/10/01", "data_type": "日付"},
+        {"item_name": "店名", "item_type": "Input", "example": "x"},
+    ]}}
+    saved, saved_dir = os.environ.get("FEATURE_NAME"), _config_loader.INTERMEDIATE_DIR
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            _config_loader.INTERMEDIATE_DIR = Path(td)
+            os.environ["FEATURE_NAME"] = "selftest_override"
+            Path(td, "selftest_override_screen_config.json").write_text('{"example_overrides": {"店名": "本店"}}', encoding="utf-8")
+            _config_loader.clear_cache()
+            fill(out, [])
+            from verify_vs_source import check_examples
+            assert check_examples([{"item_name": "店名", "example": "本店"}], []) == []
+            assert check_examples([{"item_name": "店名", "example": "支店"}], [])
+    finally:
+        _config_loader.INTERMEDIATE_DIR = saved_dir
+        _config_loader.clear_cache()
+        if saved is None:
+            os.environ.pop("FEATURE_NAME", None)
+        else:
+            os.environ["FEATURE_NAME"] = saved
+    got = [i["example"] for i in out["screen_layout"]["items"]]
+    assert got == ["01", "1,234", "1,234 円", "12.3000", "2026/12/31", "2026/12/31", "2026/10/01", "本店"], got
     print("[selftest OK] _compose_fixed_example (R2: 子要素の連結・JSX の空白の規則・式が決まらない/開始タグで始まらない/部品/複数の出典は触らない・冪等)")
 
 

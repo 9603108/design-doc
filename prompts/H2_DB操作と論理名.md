@@ -24,7 +24,10 @@
 ## 書く欄(`_unit_H2.json`。db_operations の行を作る)
 - `logical_names[]`: {physical_table, logical_table, physical_column, logical_column}。dataset に出る列を全部。kind が alias_only の列の行は alias_name(別名)も持ち、physical_column は空にする(実列の行は alias_name を省いてよい)
   - 別名を physical_column に書いた・logical_names で alias_name を落とした行は、検査(verify_partials)と合成が下書きの事実から機械で直す(推測では直さない)。それでも別名の行が1行も無い列は [列の省略] で差し戻す
-- `db_operations[]`: {id, api_endpoint, operation_type, dataset[], joins[], where[], group_by[], aggregate, order_by[], insert_values[], update_values[], transaction, error_message_id, execute_when}
+- `db_operations[]`: {id, api_endpoint, operation_type, dataset[], joins[], where[], group_by[], aggregate, order_by[], order_by_note, insert_values[], update_values[], transaction, error_message_id, execute_when}
+  - order_by_note は並び順の説明と取得件数(LIMIT・OFFSET)の文。docx では並び順の表の下に出る。order_by[].when は、並べ替えそのものに条件があるときだけ書く
+  - 関連する約束(書くのは H2 ではなく screen_config・project_config の側): screen_config の example_overrides {項目名: 例示値} は型の見本値より優先する。project_config の logging.observation_points[].position_by_event は "end" か {"after": "手順の文の一部"}(当たらなければ ERROR)。フロント受信記録の観測点は API 実行の直後・画面項目マッピングの前に入れる。step_kind_keywords には branch・calculation のほか screen_update・state_update などの種別の語を書ける
+  - insert_values・update_values の value は、リクエストの値なら data.<キー名>(例 data.item_code、data.authors[].author_code)で書く。定義の無い呼び名(〜パラメータ)は使わない。変更前と変更後の値は item_code(変更前) のように書き分ける
   - id は `db_op_<action>`(1つの action に SQL が複数なら `db_op_<action>_<n>`、実行順)
   - api_endpoint は {action}。trigger_events は書かない(apply_react_draft.py が下書きから写す。HTML の画面だけ event_code を書く)
     - trigger_events は「その action の API を呼ぶイベント」。別の API の中で同じ SQL が動くだけのイベントは書かず、その API の related_db_operations に id を挙げる。details の呼出と食い違うと検査が [参照] で差し戻す

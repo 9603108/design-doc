@@ -243,11 +243,10 @@ class Paragraph extends _OriginalParagraph {
   constructor(opts = {}) {
     // 小見出し・表の説明の段落(spacing.after が 30 か 40)は、次の表と同じページに置く(MAUI は変えない)
     const keep = !MAUI && opts && opts.spacing && (opts.spacing.after === 30 || opts.spacing.after === 40) ? { keepNext: true } : {};
-    if (opts && opts.indent === undefined) {
-      super({ ...opts, ...keep, indent: { left: currentIndent } });
-    } else {
-      super({ ...opts, ...keep });
-    }
+    const merged = opts && opts.indent === undefined ? { ...opts, ...keep, indent: { left: currentIndent } } : { ...opts, ...keep };
+    super(merged);
+    // main() が表の直前の段落を keepNext で作り直すときに使う
+    this._opts = merged;
   }
 }
 
@@ -423,6 +422,8 @@ function dropEmptyCols(headers, rows, ratios, optional) {
 
 // 目的: 4章のトリガー一覧を 5.1 の呼出元が引くための保持先。main() が代入する。
 let _triggerGroups = [];
+// 目的: 5.5 のエラー表が本文からメッセージIDを引くための保持先。main() が代入する。
+let _messages = [];
 
 function p(text, opts = {}) {
   // v34: currentIndent を参照して本文段落にも階層インデントを適用
@@ -599,7 +600,9 @@ function thCell(text, width, opts = {}) {
     children: [new Paragraph({
       children: [new TextRun({ text: sanitizeBusinessTerms(text), font: FONT_BODY, size: SIZE_TABLE_HEADER, bold: true })],
       alignment: AlignmentType.CENTER,
-      indent: { left: 0 }
+      indent: { left: 0 },
+      // 見出し行を次の行と同じページに置く(MAUI は変えない)
+      ...(MAUI ? {} : { keepNext: true })
     })]
   });
 }
@@ -805,6 +808,9 @@ function calcAspectFit(pngPath, displayWidthPx, maxHeightPx = Infinity) {
 // MAUI の 2.1 の図の高さの上限(px)。本文の高さから、章と節の見出しとキャプションの分(3000 dxa = 150pt)を引く。
 const FLOW_FIGURE_MAX_HEIGHT_PX = Math.floor((PAGE_HEIGHT - MARGIN * 2 - 3000) * 96 / 1440);
 
+// MAUI 以外の図の高さの上限(px)。図の前に置く参照文と読み方の段落の分を空けて、図と表題を同じページに収める。
+const FIGURE_MAX_HEIGHT_PX = FLOW_FIGURE_MAX_HEIGHT_PX - 80;
+
 // =============================================================================
 // A3（2026-07-19）: 図番号・キャプション・読み方定型文
 // =============================================================================
@@ -990,7 +996,8 @@ function withPhysical(logical, kind, maps, table) {
  */
 function formatLocationHierarchy(location) {
   if (!Array.isArray(location) || location.length === 0) return '';
-  return location.map((part, idx) => {
+  // 項目名がエリア名と同じときは1回だけ出す(MAUI は変えない)
+  return location.filter((part, i) => MAUI || i === 0 || part !== location[i - 1]).map((part, idx) => {
     if (idx === 0) return part;
     // 1段目以降は全角スペースでインデント + 「└ 」プレフィックス
     const indent = '　'.repeat(idx - 1);
@@ -1418,23 +1425,23 @@ function sectionProcessFlow(data) {
         const imgData = fs.readFileSync(diagram.png_path);
         const displayWidth = (diagram.embed_size && diagram.embed_size.width_px) || 600;
         const { width: w, height: h } = calcAspectFit(diagram.png_path, displayWidth,
-          meta.source_kind === 'maui' ? FLOW_FIGURE_MAX_HEIGHT_PX : undefined);
+          meta.source_kind === 'maui' ? FLOW_FIGURE_MAX_HEIGHT_PX : FIGURE_MAX_HEIGHT_PX);
         const fig = buildFigureCaption('2', processStructureCaptionTitle);
         result.push(...lead(`業務フローの全体像を${fig.label}に示します。`));
+        // B3（2026-07-19）: diagram.reading_note があれば FIGURE_READING_NOTES の代わりに使用。説明文は図の前に置く
+        const processStructureReadingNote = diagram.reading_note || FIGURE_READING_NOTES.process_structure;
+        if (processStructureReadingNote) {
+          result.push(...lead(processStructureReadingNote));
+        }
         result.push(new Paragraph({
           alignment: AlignmentType.CENTER,
           children: [new ImageRun({
             type: 'png', data: imgData, transformation: { width: w, height: h },
             altText: { title: processStructureCaptionTitle, description: `${flowName}画面の業務フロー`, name: diagram.id }
           })],
-          ...keep
+          ...(MAUI ? keep : { keepNext: true })
         }));
         result.push(fig.paragraph);
-        // B3（2026-07-19）: diagram.reading_note があれば FIGURE_READING_NOTES の代わりに使用（未指定時は従来通りフォールバック）。
-        const processStructureReadingNote = diagram.reading_note || FIGURE_READING_NOTES.process_structure;
-        if (processStructureReadingNote) {
-          result.push(...lead(processStructureReadingNote));
-        }
         processStructureEmbedded = true;
       } catch (e) {
         console.warn(`[warn] 処理構成図PNG埋め込み失敗 (${diagram.png_path}): ${e.message}`);
@@ -1564,8 +1571,14 @@ function sectionScreenLayout(sl, data) {
       const imgData = fs.readFileSync(diagram.png_path);
       // PNG実寸からアスペクト比固定で h 算出（横伸び問題対策、v8）
       const displayWidth = (diagram.embed_size && diagram.embed_size.width_px) || 640;
-      const { width: w, height: h } = calcAspectFit(diagram.png_path, displayWidth);
+      const { width: w, height: h } = calcAspectFit(diagram.png_path, displayWidth, MAUI ? undefined : FIGURE_MAX_HEIGHT_PX);
+      // B3（2026-07-19）: diagram.reading_note があれば FIGURE_READING_NOTES の代わりに使用。説明文は図の前に置く
+      const screenStructureReadingNote = diagram.reading_note || FIGURE_READING_NOTES.screen_structure;
+      if (screenStructureReadingNote) {
+        figure.push(...lead(screenStructureReadingNote));
+      }
       figure.push(new Paragraph({
+        ...(MAUI ? {} : { keepNext: true }),
         alignment: AlignmentType.CENTER,
         children: [new ImageRun({
           type: 'png',
@@ -1579,11 +1592,6 @@ function sectionScreenLayout(sl, data) {
         })]
       }));
       figure.push(fig.paragraph);
-      // B3（2026-07-19）: diagram.reading_note があれば FIGURE_READING_NOTES の代わりに使用。
-      const screenStructureReadingNote = diagram.reading_note || FIGURE_READING_NOTES.screen_structure;
-      if (screenStructureReadingNote) {
-        figure.push(...lead(screenStructureReadingNote));
-      }
       svgEmbedded = true;
     } catch (e) {
       figure.length = 0;
@@ -2713,18 +2721,27 @@ function renderDbOperationDetail(blocks, dbOp, maps) {
   }
   if (dbOp.order_by && dbOp.order_by.length > 0) {
     subTitle('  ▸ 並び順');
-    blocks.push(buildTable(['順', 'テーブル', '列', '方向', '適用'], dbOp.order_by.map((o, i) => [
+    // 全行が「常に」なら適用の列を出さない(MAUI は変えない)
+    const cols = !MAUI && dbOp.order_by.every(o => !o.when || o.when === '常に') ? 4 : 5;
+    blocks.push(buildTable(['順', 'テーブル', '列', '方向', '適用'].slice(0, cols), dbOp.order_by.map((o, i) => [
       String(o.priority || o.no || i + 1),
       withPhysical(o.logical_table, 'table', maps),
       withPhysical(o.logical_column, 'column', maps, o.logical_table),
       o.direction || '', // fallback-ok: 方向は旧版の中間 JSON に無いので空欄で描く(where の value と同じ扱い)
       o.when || '常に' // fallback-ok: when は分岐で変わるときだけ書く任意の欄。無ければ常に適用
-    ]), [1, 4, 4, 1, 2]));
+    ].slice(0, cols)), [1, 4, 4, 1, 2].slice(0, cols)));
   }
+  // 並び順の説明と取得件数は表の下の段落に出す
+  if (!MAUI && dbOp.order_by_note) blocks.push(p(dbOp.order_by_note));
+  // insert_values・update_values の列の物理名は、書き込み先の表と列の組で引く。
+  // 意味: 商品コードのように複数の表にある列は、表を指定しないと物理名が決まらず付かないため。
+  // 接続: joins[].type が 登録先・更新先 の先頭の logical_table を withPhysical の第4引数に渡す（無ければ表を問わない逆引き）。
+  const writeJoin = (dbOp.joins || []).find(j => j.type === '登録先' || j.type === '更新先');
+  const writeTable = writeJoin && writeJoin.logical_table;
   // insert_values
   if (dbOp.insert_values && dbOp.insert_values.length > 0) {
     const rows = dbOp.insert_values.map(v => [
-      String(v.no || ''), withPhysical(v.logical_column, 'column', maps), v.value || ''
+      String(v.no || ''), withPhysical(v.logical_column, 'column', maps, writeTable), v.value || ''
     ]);
     blocks.push(new Paragraph({
       children: [new TextRun({ text: '  ▸ 登録値', font: FONT_BODY, size: SIZE_BODY, bold: true })],
@@ -2736,7 +2753,7 @@ function renderDbOperationDetail(blocks, dbOp, maps) {
   // update_values
   if (dbOp.update_values && dbOp.update_values.length > 0) {
     const rows = dbOp.update_values.map(v => [
-      String(v.no || ''), withPhysical(v.logical_column, 'column', maps), v.value || ''
+      String(v.no || ''), withPhysical(v.logical_column, 'column', maps, writeTable), v.value || ''
     ]);
     blocks.push(new Paragraph({
       children: [new TextRun({ text: '  ▸ 更新値', font: FONT_BODY, size: SIZE_BODY, bold: true })],
@@ -3259,6 +3276,14 @@ function sectionMessages(messages, opts = {}) {
   // MAUI は章番号を固定するので、0 件でも章を出して「該当なし」と書く(他の章と同じ)
   if (!messages || messages.length === 0) return opts.maui ? [h2(`${prefix}. メッセージ一覧`), p('（該当なし）')] : [];
   // v50.5: 新体系 message_id (MS#) を主 ID として表示。code (MSI/MSE 由来) は業務追跡用に併記。
+  // メッセージID順(MSE→MSW→MSI、番号順)に並べる。MAUI は変えない
+  if (!opts.maui) {
+    const rank = m => {
+      const hit = /^MS([EWI])(\d+)/.exec(m.message_id || '');
+      return hit ? 'EWI'.indexOf(hit[1]) * 1e9 + Number(hit[2]) : Number.MAX_SAFE_INTEGER;
+    };
+    messages = [...messages].sort((a, b) => rank(a) - rank(b));
+  }
   // WHY: エラー code は api_spec の error_code を message_id で結んだもの。結べないメッセージは空欄(推測で埋めない)
   const errorCodes = opts.errorCodeByMessageId || {}; // fallback-ok: 呼出元が渡さなければ全行を空欄で出す
   const rows = messages.map(m => [
@@ -3288,7 +3313,7 @@ function sectionMessages(messages, opts = {}) {
   // 種別は日本語で出す。画面の確認ダイアログ(confirm、または確認の文末)は「確認」。行の色は元の severity で決める
   const labels = { error: 'エラー', warning: '警告', info: '通知' };
   messages.forEach((m, i) => {
-    rows[i][3] = m.confirm || /(か？|ますか。)$/.test(m.message || '') ? '確認' : labels[m.severity] || rows[i][3];
+    rows[i][3] = m.confirm || /(か[？?]|ますか。)(\s*（[^）]*）)?$/.test(m.message || '') ? '確認' : labels[m.severity] || rows[i][3];
     rows[i][5] = rows[i][5] || '画面';
   });
   const fills = messages.map(m => (m.severity === 'error' ? FILL_ERROR : m.severity === 'warning' ? FILL_WARNING : undefined));
@@ -4217,23 +4242,20 @@ function sectionCommonLogic(commonLogic, opts = {}) {
       const _totI = inputColRatios.reduce((a, b) => a + b, 0);
       const inputColWidths = inputColRatios.map(r => Math.floor(inputTableWidth * r / _totI));
       inputColWidths[inputColWidths.length - 1] += (inputTableWidth - inputColWidths.reduce((a, b) => a + b, 0));
-      const inputRows = cl.inputs.map(it => {
+      // 断片の書式 {name, source} も受ける(名称=name、用途=source)
+      const inputRows = cl.inputs.map((it, i) => {
         const purposeCell = (Array.isArray(it.purpose_details) && it.purpose_details.length > 0)
           ? tdCellWithDetails(it, 'purpose', inputColWidths[4])
-          : (it.purpose || '');
+          : (it.purpose || it.source || '');
         return [
-          String(it.no || ''),
+          String(it.no || (MAUI ? '' : i + 1)),
           clKindLabel(it.kind) || '引数',
-          it.item_name || '',
+          it.item_name || it.name || '',
           it.type || '—',
           purposeCell
         ];
       });
-      blocks.push(buildTable(
-        ['No', '種別', '項目・名称', '型', '用途'],
-        inputRows,
-        inputColRatios
-      ));
+      blocks.push(buildTable(...dropEmptyCols(['No', '種別', '項目・名称', '型', '用途'], inputRows, inputColRatios, [3])));
     } else {
       blocks.pop();
     }
@@ -4291,23 +4313,20 @@ function sectionCommonLogic(commonLogic, opts = {}) {
       const _totO = outColRatios.reduce((a, b) => a + b, 0);
       const outColWidths = outColRatios.map(r => Math.floor(outTableWidth * r / _totO));
       outColWidths[outColWidths.length - 1] += (outTableWidth - outColWidths.reduce((a, b) => a + b, 0));
-      const outRows = cl.outputs.map(o => {
+      // 断片の書式 {name, destination} も受ける
+      const outRows = cl.outputs.map((o, i) => {
         const purposeCell = (Array.isArray(o.purpose_details) && o.purpose_details.length > 0)
           ? tdCellWithDetails(o, 'purpose', outColWidths[4])
-          : (o.purpose || '');
+          : (o.purpose || o.destination || '');
         return [
-          String(o.no || ''),
+          String(o.no || (MAUI ? '' : i + 1)),
           clKindLabel(o.kind) || '戻り値',
-          o.item_name || '',
+          o.item_name || o.name || '',
           o.type || '—',
           purposeCell
         ];
       });
-      blocks.push(buildTable(
-        ['No', '種別', '項目・名称', '型', '用途'],
-        outRows,
-        outColRatios
-      ));
+      blocks.push(buildTable(...dropEmptyCols(['No', '種別', '項目・名称', '型', '用途'], outRows, outColRatios, [3])));
     } else {
       blocks.pop();
     }
@@ -4323,17 +4342,21 @@ function sectionCommonLogic(commonLogic, opts = {}) {
       spacing: { before: 120, after: 40 }
     }));
     if (Array.isArray(cl.errors) && cl.errors.length > 0) {
-      const errRows = cl.errors.map(e => [
-        String(e.local_no || ''),
-        e.condition || '',
-        e.message_ref || '—',
-        e.business_reason || ''
-      ]);
-      blocks.push(buildTable(
-        ['No', '条件', 'メッセージ ID', '業務的影響'],
-        errRows,
-        [1, 5, 2, 5]
-      ));
+      if (MAUI) {
+        blocks.push(buildTable(
+          ['No', '条件', 'メッセージ ID', '業務的影響'],
+          cl.errors.map(e => [String(e.local_no || ''), e.condition || '', e.message_ref || '—', e.business_reason || '']),
+          [1, 5, 2, 5]
+        ));
+      } else {
+        // 断片の書式 {condition, message} も受ける。本文が messages[] と一致すればメッセージIDを出す
+        const errRows = cl.errors.map((e, i) => {
+          const hit = e.message && _messages.find(m => m.message === e.message);
+          return [String(e.local_no || i + 1), e.condition || '', e.message || '',
+            e.message_ref || (hit ? hit.message_id : ''), e.business_reason || ''];
+        });
+        blocks.push(buildTable(...dropEmptyCols(['No', '条件', 'メッセージ', 'メッセージ ID', '業務的影響'], errRows, [1, 5, 5, 2, 5], [2, 3, 4])));
+      }
     } else {
       blocks.pop();
     }
@@ -4443,6 +4466,7 @@ function main() {
   // 全セクションを順次組み立て
   MAUI = meta.source_kind === 'maui';
   _triggerGroups = data.trigger_groups || [];
+  _messages = data.messages || [];
   const mauiParts = { h2, h3, p, buildTable, note: mauiSourceNote };
   const children = [];
 
@@ -4529,6 +4553,18 @@ function main() {
       ]
     })]
   });
+
+  // 表の直前の段落(概要・呼出元など)が前のページに残らないよう、見出し・図・改ページの手前まで keepNext を付ける(MAUI は変えない)
+  if (!MAUI) {
+    const stops = c => c._opts.heading || (c._opts.children || []).some(r => r instanceof ImageRun || r instanceof PageBreak);
+    children.forEach((block, i) => {
+      if (!(block instanceof Table)) return;
+      for (let j = i - 1; j >= 0 && i - j <= 8 && children[j] instanceof Paragraph && !stops(children[j]); j--) {
+        const opts = children[j]._opts;
+        children[j] = new Paragraph({ ...opts, keepNext: true });
+      }
+    });
+  }
 
   // Document
   const doc = new Document({

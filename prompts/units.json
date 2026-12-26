@@ -22,7 +22,9 @@
     "S2": {
       "model": "sonnet",
       "title": "バック処理の業務の説明",
-      "after": ["S1"],
+      "after": [
+        "S1"
+      ],
       "prompt": "prompts/S2_バック処理の業務.md",
       "owns": [
         "api_spec[].name",
@@ -54,7 +56,9 @@
     "H1": {
       "model": "haiku",
       "title": "イベントの清書",
-      "after": ["S1"],
+      "after": [
+        "S1"
+      ],
       "prompt": "prompts/H1_イベントの清書.md",
       "owns": [
         "events"
@@ -74,6 +78,7 @@
         "db_operations[].group_by",
         "db_operations[].aggregate",
         "db_operations[].order_by",
+        "db_operations[].order_by_note",
         "db_operations[].insert_values",
         "db_operations[].update_values",
         "db_operations[].transaction",

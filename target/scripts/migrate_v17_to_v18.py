@@ -501,6 +501,11 @@ def _behavior_kinds_for_src(src) -> frozenset:
     return frozenset(kinds)
 
 
+def _project_kind_words() -> dict:
+    """project_config の step_kind_keywords({kind: [案件固有の語]})。呼出元: _guess_step_kind と _build_event_steps。"""
+    return load_project_config(FEATURE_NAME).get("step_kind_keywords", {})
+
+
 def _guess_step_kind(text: str, react_kinds: frozenset = frozenset()) -> str:
     """ステップ description から kind を推定する（v29 で追加）。
     react_kinds: 同じ処理の行範囲に重なる react behavior の kind（_behavior_kinds_for_src）。文面より優先して使う。
@@ -516,8 +521,9 @@ def _guess_step_kind(text: str, react_kinds: frozenset = frozenset()) -> str:
     - WebSocket 受信 / 通知 → event_emit
     - それ以外 → state_update
 
-    calculation と branch の判定語には、project_config.json の step_kind_keywords
-    （例: {"branch": ["案件固有のモード名"], "calculation": ["案件固有の金額項目名"]}）を足して判定する。
+    project_config.json の step_kind_keywords で、種別ごとに案件固有の語を足せる
+    （例: {"branch": ["案件固有のモード名"], "state_update": ["控える"]}）。
+    calculation と branch の語は下の一般語と同じ順位で、他の種別の語は一般語より先に判定する。
     """
     t = text or ""
     # 2026-10-05 汎用化: 案件固有の判定語を直書きせず、project_config の step_kind_keywords から足す。
@@ -526,7 +532,10 @@ def _guess_step_kind(text: str, react_kinds: frozenset = frozenset()) -> str:
     # 接続情報: 読み元は _config_loader.load_project_config（target/intermediate/{機能名}_project_config.json。
     #          機能名ごとにキャッシュされ、ファイルが無ければ空 dict）。
     #          戻り値は _renumber_init_steps と _build_event_steps が front_processes[].steps[].kind に入れる。
-    extra_keywords = load_project_config(FEATURE_NAME).get("step_kind_keywords", {})
+    extra_keywords = _project_kind_words()
+    for kind, words in extra_keywords.items():
+        if kind not in ("calculation", "branch") and any(kw in t for kw in words):
+            return kind
     if any(kw in t for kw in ["API", "fetch", "POST", "GET ", "呼び出し", "呼出", "リクエスト"]):
         return "backend_call"
     if any(kw in t for kw in ["WebSocket", "通知を受信", "通知を送", "発火", "発信"]):
@@ -703,6 +712,9 @@ def _build_event_steps(ep: dict, ev: dict, csv_codes: frozenset = frozenset(), f
     code = ep.get("event_code")
     for i, s in enumerate(steps):
         if s["kind"] in ("data_load", "backend_call", "response_mapping"):
+            continue
+        # WHY: 案件が語で指定した種別は、下の事実・補足の規則で上書きしない
+        if any(kw in s["description"] for kw in _project_kind_words().get(s["kind"], [])):
             continue
         key = facts.get(s["description"].strip())
         if key in ("start", "success", "failure"):
@@ -994,6 +1006,7 @@ def build_backend_processes(api_spec: list, db_operations: list) -> tuple:
                     "having": db_op.get("having", []),
                     "aliases": db_op.get("aliases", []),
                     "order_by": db_op.get("order_by", []),
+                    "order_by_note": db_op.get("order_by_note", ""),  # 並び順の説明と取得件数
                     "insert_values": db_op.get("insert_values", []),
                     "update_values": db_op.get("update_values", []),
                     "cte_definitions": db_op.get("cte_definitions", []),
@@ -1355,9 +1368,20 @@ def selftest() -> int:
     bps, _ids = build_backend_processes(
         [{"action": "load", "method": "GET", "path": "/a", "description": "一覧を取得する。", "related_db_operations": ["DB1"]}],
         [{"id": "DB1", "api_endpoint": {"action": "load"}, "operation_type": "select",
-          "ctes": [{"name": "c1"}], "subqueries": [{"clause": "where"}]}])
+          "ctes": [{"name": "c1"}], "subqueries": [{"clause": "where"}], "order_by_note": "n"}])
     det = next(p for p in bps[0]["processing"] if p["kind"] == "db_operation")["db_op_detail"]
     assert det["ctes"] == [{"name": "c1"}] and det["subqueries"] == [{"clause": "where"}], det
+    assert det["order_by_note"] == "n", det
+
+    # step_kind_keywords: 案件の語は一般語より先に当たり、補足への倒し込みもしない。語の無い文は変わらない
+    global _project_kind_words
+    real_words = _project_kind_words
+    try:
+        _project_kind_words = lambda: {"state_update": ["控える"], "screen_update": ["見出しに"]}
+        got = [s["kind"] for s in _build_event_steps({"details": ["項目を控える", "見出しに名前を出す", "値を控える", "そのままにする"]}, {})]
+        assert got == ["state_update", "screen_update", "state_update", "note"], got
+    finally:
+        _project_kind_words = real_words
 
     # B9 c: 初期処理の backend_call の前後に EV00 の開始時・失敗時の step を入れる(件数が合うときだけ)
     fe = {"event": "EV00", "call": "load", "before_call": ["loading=true", "error=null"], "on_success": ["rows"],

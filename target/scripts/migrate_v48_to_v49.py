@@ -221,6 +221,12 @@ def migrate_response_to_screen_mapping(data: dict, item_lookup: dict) -> int:
                 existing_mapping_bids.add(bid)
                 inserted += 1
 
+        # WHY: フロント受信記録(観測点 6)は API 実行の直後で、画面項目への写しより前。上で写し行を呼出の直後に
+        #      入れると受信記録より前になるので入れ替える。呼出 step は apply_logging_steps が入れる
+        for i in range(len(new_steps) - 1):
+            if new_steps[i].get("kind") == "response_mapping" and new_steps[i + 1].get("observation_no") == 6:
+                new_steps[i], new_steps[i + 1] = new_steps[i + 1], new_steps[i]
+
         # step_no 再採番
         for i, s in enumerate(new_steps, start=1):
             s["step_no"] = i
@@ -431,6 +437,15 @@ def selftest() -> int:
         m = steps[1]["response_mapping"]["mappings"][0]
         check(m.get("item_ref_no") == "IT46", f"移動後の行が IT46 を指す: {m}")
         check(m.get("screen_item_nth") == 2, f"移動後の行に screen_item_nth=2 が残る: {m}")
+
+    # 受信記録(観測点 6)は写し行より前
+    log_data = {"backend_processes": [{"process_id": "BE1", "response_spec": {"response_to_screen_mapping": [dict(base, transform="")]}}],
+                "front_processes": [{"process_id": "FR1", "steps": [
+                    {"kind": "backend_call", "backend_call": {"backend_id": "BE1"}},
+                    {"kind": "logging_call", "observation_no": 6}]}]}
+    migrate_response_to_screen_mapping(log_data, lookup)
+    kinds = [s["kind"] for s in log_data["front_processes"][0]["steps"]]
+    check(kinds == ["backend_call", "logging_call", "response_mapping"], f"受信記録は写し行の前: {kinds}")
 
     # response_mapping_skip_events: 指定イベントの処理には写し行を入れず、他の処理には入れる
     skip_data = {

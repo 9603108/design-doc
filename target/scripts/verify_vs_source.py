@@ -508,10 +508,14 @@ def _derived_example(item):
     return False
 
 
-def check_examples(items, strings):
-    """S1 の screen_layout.items[].example が、ソースの文字列に実在するか(D1 後半)。"""
+def check_examples(items, strings, feature=None):
+    """S1 の screen_layout.items[].example が、ソースの文字列に実在するか(D1 後半)。
+    screen_config の example_overrides と同じ値は、案件で決めた例なので照合しない(feature 省略時は環境変数 FEATURE_NAME)。"""
+    from _compose_fixed_example import _overrides
+    overrides = _overrides(feature)
     return [f"[WARN] [例示値] screen_layout.items[{i.get('item_name')}]: example「{i['example']}」がソースの文字列に無い → 差し戻し先 S1"
             for i in items if isinstance(i, dict) and i.get("example") and not _wholly_runtime(i.get("src")) and not _derived_example(i)
+            and str(overrides.get(i.get("item_name"))) != str(i["example"])
             and not _example_in_source(norm(str(i["example"])), strings)]
 
 
@@ -2037,7 +2041,7 @@ def main(argv=None):
     if not strings:
         print("[WARN] [文言] ソースの文字列が1つも取れない(source_files と src の file を確認)")
         return 0
-    problems = check_messages(data, strings) + check_examples((data.get("screen_layout") or {}).get("items") or [], strings)
+    problems = check_messages(data, strings) + check_examples((data.get("screen_layout") or {}).get("items") or [], strings, feat)
     cands, jsx, beh, disp_rows = [], [], [], []
     bapis, rd_all = {}, {}
     type_problems, n_sql, plan, bound_problems, n_bound, fact_problems = [], 0, None, [], 0, []

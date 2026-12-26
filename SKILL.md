@@ -83,7 +83,7 @@ node target/scripts/generate_design.js --dir /path/to/Views --all --output /path
 | project_config | `api_wrapper_classes` | API 呼出を包む共通部品のクラス名 | `[]` |
 | project_config | `api_call_functions` | （任意）API 呼出の関数名の配列（例: `call`）。`call('<action>', ...)` 形の呼出の第1引数の文字列リテラルを action として拾う | `[]` |
 | project_config | `verify_overrides.noise_words` | 呼出グラフの突き合わせで無視する一般語 | `[]` |
-| project_config | `step_kind_keywords` | 処理ステップの分類（`branch` / `calculation`）に足す案件固有の語 | 空 |
+| project_config | `step_kind_keywords` | 処理ステップの種別（`branch` / `calculation` のほか `state_update`・`screen_update`・`note` など、どの種別にも足せる）に足す案件固有の語。`calculation` と `branch` 以外は一般語より先に判定する | 空 |
 | project_config | `logging.observation_points` | 観測点ログの観測点の定義。無ければ観測点ログのステップ挿入を省く | 定義なし |
 | project_config | `docx_output.doc_title` / `font` / `font_size_pt` / `toc_depth` | 文書種別名 / 本文の字体 / 本文の大きさ / 目次の深さ | `"詳細設計書"` / `'Meiryo UI'` / `8` / `'1-3'` |
 | project_config（手順書だけが参照） | `execution_locations` | 動作場所として書いてよい語の一覧 | `["ブラウザ", "サーバー(API)", "データベース", "定義のみ"]` |
@@ -754,7 +754,7 @@ screen_config.json が「画面別の業務的構造」を持つのに対し、*
 
 | project_config.json のキー | 用途（既定値） | 使用スクリプト |
 |:---|:---|:---|
-| `logging.observation_points[]` | 観測点モデル定義（trigger_function / captures / triggered_when / business_meaning / sub_observations[]）。観測点の数は案件による。**定義が無ければ、観測点ログのステップ挿入（Phase 5.7 / `apply_logging_steps.py`）は省く** | `apply_logging_steps.py` / `build_call_graph.py` / `verify_call_graph.py` |
+| `logging.observation_points[]` | 観測点モデル定義（trigger_function / captures / triggered_when / business_meaning / sub_observations[]）。観測点の数は案件による。`position_by_event` の値は `"end"`（処理の末尾）か `{"after": "手順の文の一部"}`（その文を含む最初の手順の直後。当たらなければ ERROR）。**定義が無ければ、観測点ログのステップ挿入（Phase 5.7 / `apply_logging_steps.py`）は省く** | `apply_logging_steps.py` / `build_call_graph.py` / `verify_call_graph.py` |
 | `logging` 配下のその他のキー | 観測点ログに自動で付くメタ項目、ログの経路、運用の原則など、案件のロギング規約の仕様根拠。書式は案件の自由 | 仕様根拠として記載（スクリプトは値を使わない） |
 | `audit_logging.trigger_function` | 監査ログ送信関数名（例: `write_audit_log`） | `build_call_graph.py` / `verify_call_graph.py` |
 | `verify_overrides.legacy_event_code_patterns[]` | 案件で定義した旧形式のイベントコードの正規表現（文字列の配列）。いずれかに一致する `event_code` の残存を、旧形式として WARN にする（既定 `[]`。空なら `EV` + 数字の形式だけを見る） | `verify_intermediate.py` |
@@ -771,7 +771,7 @@ screen_config.json が「画面別の業務的構造」を持つのに対し、*
 | `api_wrapper_classes[]` | API 呼出を包む共通部品のクラス名（`new クラス名(` の形で API を呼ぶもの。既定 `[]`） | `build_call_graph.py` |
 | `api_call_functions[]`（任意） | API 呼出の関数名の配列（例: `call`）。`call('<action>', ...)` 形の呼出の第1引数の文字列リテラルを action として拾う（既定 `[]`） | `build_call_graph.py` |
 | `common_errors[]` / `auth_description`（任意） | 全 API 共通のエラー（配列）/ 認証の説明（文字列）。`_units.py` が各 api_spec の error_patterns・auth へ足す（500 系・認証切れの共通設定） | `_units.py` |
-| `step_kind_keywords.branch[]` / `.calculation[]` | 処理ステップを「分岐」「計算」に分類するときに足す、案件固有の語（既定は空） | `migrate_v17_to_v18.py` |
+| `step_kind_keywords.branch[]` / `.calculation[]` ほか（`state_update`・`screen_update`・`note` など） | 処理ステップを種別に分類するときに足す、案件固有の語（既定は空）。`calculation` と `branch` 以外は一般語より先に判定する | `migrate_v17_to_v18.py` |
 | `docx_output.doc_title` | 文書種別名。表題とヘッダーに出る（既定 `"詳細設計書"`） | `generate_docx.js` |
 | `docx_output.font` | 本文の字体（既定 `'Meiryo UI'`） | `generate_docx.js` |
 | `docx_output.font_size_pt` | 本文の大きさ（既定 `8`。見出し・表ヘッダー・等幅は連動しない） | `generate_docx.js` |
