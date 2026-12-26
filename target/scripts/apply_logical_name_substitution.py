@@ -145,6 +145,10 @@ def substitute_text(text: str, col_pattern, col_map: dict, table_pattern, table_
         existing = f"{lc}[{pc}]"
         if existing in result:
             result = result.replace(existing, protect(existing))
+    # WHY: SQL の文字列の値('r04_items' など)は物理名そのものを比べる条件なので、論理名を足さない
+    for name in list(col_map) + list(table_map):
+        if f"'{name}'" in result:
+            result = result.replace(f"'{name}'", protect(f"'{name}'"))
     # テーブル: 同様
     for pt, lt in table_map.items():
         existing = f"{lt}[{pt}]"
