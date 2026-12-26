@@ -395,7 +395,7 @@ Phase 4 の後に中間 JSON へ手で書いた内容は、Phase 4（`migrate_v1
   2.2 IPO データフロー図（screen_config の diagrams に ipo_flowchart があるときだけ）
   2.3 画面遷移図（screen_transition の PNG があるときだけ）
 3 画面レイアウト
-  3.1 画面構成図 / 3.2 画面エリア一覧 / 3.3 画面項目一覧（3.3.N エリア別）
+  3.1 画面構成図（実画面の画像。MAUI は画面配置図） / 3.2 画面エリア一覧 / 3.3 画面項目一覧（3.3.N エリア別）
 4 トリガー（呼ぶ側。画面操作 / 自動 / 外部の種類ごと。各トリガーが呼ぶフロント処理 [FR#] を示す）
 5 処理詳細（呼ばれる側）
   5.1 フロント処理 → [FR#] xxx処理
@@ -696,6 +696,7 @@ done
 | `front_area_keywords[]` | front_process のエリア分類用キーワード（順序保証） | `migrate_v17_to_v18.py` |
 | `trigger_dispatch` | event_code → dispatch 定義（dispatch[] / strip_step_keywords）。キーの event_code でトリガーに結ぶ（`trigger_match_keyword` は event_code の無い古い中間 JSON だけに使う）。キーは Phase 1 の `events[].event_code`、`then_call` は `F001` 形式の処理の番号（初期処理が `F001`、以降は event_processes の並び順に `F002` から） | `apply_trigger_dispatch.py` |
 | `diagrams.{id}.spec` | 処理構成図 / 画面構成図 / IPO Flowchart の論理構造（nodes/edges/structure） | `add_diagrams_to_intermediate.py` |
+| `screen_images` | 3.1 に載せる実画面の画像（`{note, images: [{path, caption}]}`。MAUI 以外は必須で、無いと gate が不合格になる）。撮り方は 17_構成図生成.md「実画面の画像」 | `add_diagrams_to_intermediate.py` / `generate_docx.js` / `verify_intermediate.py` |
 | `diagrams.ipo_flowchart.svg_layout` | IPO Flowchart の SVG レイアウト座標（triggers/fronts/backends/dbs/scenarios）。`diagrams` に `ipo_flowchart` を書いたときだけ IPO 図が作られる（無ければスクリプトが省く旨を表示して正常終了し、docx の「2.2 IPO データフロー図」も出ない） | `build_ipo_flowchart_svg.py` |
 | **`derived_processes[]` (v52)** | **派生処理マーク**（出力メニュー押下 / CSV ダウンロード / メール通知 等、trigger_groups に直接トリガーがないため `dead_code_candidate` と誤検出される処理を業務語彙で明示）。各エントリは `{trigger_event_ref, source_menu, kind, then_call[], then_message, derived_from}` 形式 | `apply_trigger_dispatch.py` / `verify_call_graph.py`（誤検出抑止） |
 | **`areas[].screen_no="0"` / null（v52）** | **裏方領域パターン**（WebSocket 購読 / 排他通知 / 編集ロック通知 等、画面表示なしのバックグラウンド領域を `areas[]` に登録）。`description` には「裏方領域、画面表示なし」を必ず明記。`area_keyword_fallback[]` にも「WebSocket / 排他通知 / 編集ロック」キーワードのフォールバック対応を追加 | `add_screen_areas.py` / `normalize_screen_terminology.py` |

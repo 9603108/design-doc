@@ -37,7 +37,7 @@ from pathlib import Path
 #                      使うのは本ファイルの main()。
 import sys
 sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))  # G17: python3 -I でも同じフォルダの import を通す
-from _config_loader import get_diagram_spec, get_all_diagram_ids, get_feature_name_from_argv, INTERMEDIATE_DIR
+from _config_loader import get_diagram_spec, get_all_diagram_ids, get_feature_name_from_argv, get_screen_images, INTERMEDIATE_DIR
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 SKILL_DIR = SCRIPT_DIR.parent.parent
@@ -105,6 +105,8 @@ def main():
     diagrams = [x for x in diagrams if x.get("id") not in new_ids]
     diagrams.extend(new_diagrams)
     d["diagrams"] = diagrams
+    # 実画面の画像。generate_docx.js の 3.1 が、論理エリアの図の代わりに載せる
+    d["screen_images"] = get_screen_images(feature_name)
 
     with INTERMEDIATE.open("w", encoding="utf-8") as f:
         json.dump(d, f, ensure_ascii=False, indent=2)

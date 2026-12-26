@@ -218,6 +218,25 @@ def get_source_files(feature_name: str = None) -> list:
     return [Path(os.path.expanduser(os.path.expandvars(raw))) for raw in raw_list if raw]
 
 
+def get_screen_images(feature_name: str = None) -> dict:
+    """実画面の画像(§3.1 に載せる)を {note, images: [{path, caption}, ...]} で返す。無ければ {}。
+
+    WHY: 論理エリアの箱の図だけでは、実際の配置が読み手に伝わらない。画像が無いまま docx を出さないよう、
+         設定に書いた画像が見つからないときは止める(黙って抜かさない)。
+    接続情報: 入力 = screen_config.json の screen_images。相対パスはスキルのフォルダから見る。
+              呼出元 = add_diagrams_to_intermediate.py(中間JSON の screen_images へ写す)。
+    """
+    raw = load_screen_config(feature_name).get("screen_images") or {}
+    images = []
+    for im in raw.get("images") or []:
+        path = Path(os.path.expanduser(os.path.expandvars(im["path"])))
+        path = path if path.is_absolute() else Path(__file__).resolve().parents[2] / path
+        if not path.is_file():
+            raise SystemExit(f"screen_images の画像が無い: {path}")
+        images.append({"path": str(path), "caption": im["caption"]})
+    return {"note": raw.get("note", ""), "images": images} if images else {}
+
+
 def get_shared_modules(feature_name: str = None) -> list:
     """共通モジュール一覧（[{path, description}, ...]）を返す。"""
     return load_screen_config(feature_name).get("shared_modules", [])

@@ -1067,6 +1067,10 @@ def save_run(feat, run, logs=(), runs_root=None, inter=None, output_dir=None):
         ("docx", "docx", [output_dir / f"詳細設計書_{feat}.docx"]),
         ("logs", "検査ログ", log_paths),
     ]
+    # 実画面の画像(任意)。無い画面で「控えられなかった」と出さないよう、あるときだけ足す
+    shots = sorted((SKILL / "target" / "diagrams").glob(f"{feat}_screen_[0-9]*.png"))
+    if shots:
+        groups.append(("screens", "実画面の画像", shots))
     copied, skipped = [], []
     for folder, label, files in groups:
         files = [f for f in files if f.is_file()]

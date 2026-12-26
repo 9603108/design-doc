@@ -1567,7 +1567,10 @@ function sectionScreenLayout(sl, data) {
     h3('3.1 画面構成図')
   ];
 
-  const diagram = ((data && data.diagrams) || []).find(d => d && d.id === 'screen_structure');
+  // 実画面の画像があるときは、論理エリアの図と ASCII 図の代わりにこれを載せる(エリア#は画像に重ねてある)
+  // 接続情報: data.screen_images = {note, images: [{path, caption}]}。screen_config から add_diagrams_to_intermediate.py が写す
+  const shots = (data && data.screen_images && data.screen_images.images) || [];
+  const diagram = shots.length ? undefined : ((data && data.diagrams) || []).find(d => d && d.id === 'screen_structure');
   // 画面配置図（type=screen_mock、MAUI）は、図の画像1枚だけを出す。ASCII 図は、画像が作れなかった（または埋め込めなかった）ときだけ出す代替。
   // それ以外の画面（論理エリア図）は従来どおり、配置の ASCII 図の後に論理エリア図を続けて出す。
   const isMock = !!(diagram && diagram.type === 'screen_mock');
@@ -1612,10 +1615,28 @@ function sectionScreenLayout(sl, data) {
     }
   }
   // 図を埋め込めたら ASCII 図は重複なので出さない。MAUI の論理エリア図は従来どおり両方出す
-  if (!(svgEmbedded && (isMock || !MAUI))) {
+  if (!shots.length && !(svgEmbedded && (isMock || !MAUI))) {
     result.push(...asciiBlock(ascii));
   }
   result.push(...figure);
+  if (shots.length) {
+    result.push(...lead('実際の画面を示します。枠と番号は「3.2 画面エリア一覧」のエリア#で、説明のために画面へ重ねたものです。'));
+    if (data.screen_images.note) result.push(...lead(data.screen_images.note));
+    for (const shot of shots) {
+      const size = calcAspectFit(shot.path, 1000, FIGURE_MAX_HEIGHT_PX);
+      const fig = buildFigureCaption('3', shot.caption);
+      result.push(new Paragraph({
+        keepNext: true,
+        alignment: AlignmentType.CENTER,
+        spacing: { before: 120 },
+        children: [new ImageRun({
+          type: 'png', data: fs.readFileSync(shot.path), transformation: size,
+          altText: { title: shot.caption, description: `${shot.caption}の画面`, name: path.basename(shot.path) }
+        })]
+      }));
+      result.push(fig.paragraph);
+    }
+  }
 
   // v20: §4.2 画面エリア一覧（areas[] の権威定義表示）
   // v22: 「画面#」列を削除（area_no と screen_no が一対一で冗長というレビュー指摘対応）

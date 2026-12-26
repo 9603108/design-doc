@@ -1771,6 +1771,17 @@ def check_event_action(merged: dict) -> list:
     return issues
 
 
+def check_screen_images(merged: dict) -> list:
+    """実画面の画像(screen_images)が無ければ WARN。MAUI は XAML から配置図を作るので対象外。
+
+    WHY: 論理エリアの箱の図だけの設計書を納品し、画面のレイアウトが無いと指摘されたため。gate で気付けるようにする。
+    撮影できない画面は、理由を付けて {機能名}_warn_allow.json に登録する。
+    """
+    if (merged.get("meta") or {}).get("source_kind") == "maui" or (merged.get("screen_images") or {}).get("images"):
+        return []
+    return [("WARN", "[画面画像] screen_images が無い(3.1 に実際の画面が載らない。17_構成図生成.md「実画面の画像」)")]
+
+
 def check_diagram_ids(merged: dict) -> list:
     """B16 (round9): 構成図（diagrams.screen_structure）のラベル先頭 ID が、画面のエリア番号と一致するか検査する。
 
@@ -2108,6 +2119,9 @@ def _selftest() -> int:
                               "diagrams": {"screen_structure": {"children": [{"label": "A1 ヘッダ"}]}}}):
         print("[selftest NG] 旧番号の構成図ラベルが出ない")
         return 1
+    if not check_screen_images({}) or check_screen_images({"screen_images": {"images": [{"path": "a.png"}]}}) or check_screen_images({"meta": {"source_kind": "maui"}}):
+        print("[selftest NG] 実画面の画像の有無の判定が違う")
+        return 1
     if not check_common_logic_callers({"common_logic": [{"no": "CL1", "used_by_processes_ids": []}]}):
         print("[selftest NG] 呼出元の空が出ない")
         return 1
@@ -2444,6 +2458,7 @@ def main():
     all_issues.extend(check_initialization_items(merged, _load_react_drafts(), sc))
     all_issues.extend(check_event_action(merged))
     all_issues.extend(check_diagram_ids(merged))
+    all_issues.extend(check_screen_images(merged))
     all_issues.extend(check_common_logic_callers(merged))
     # run19 差1・差2: 写し欄の transform の画面要素の語と写し先の項目名・条件の「取得」と API を呼ぶ FR
     all_issues.extend(check_mapping_element_names(merged))
