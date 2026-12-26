@@ -236,7 +236,11 @@ def insert_logging_calls_into_front_processes(data: dict, op_map: dict):
             new_steps.insert(last_screen_update_idx + 1, _build_logging_call_step(format_id("logging", 7), 7, ops[7].get("label", "")))
         # 後ろから入れる。WHY: 同じ手順の直後に複数あるとき、書いた順を保つ
         for call, target in reversed(afters):
-            new_steps.insert(next(i for i, s in enumerate(new_steps) if s is target) + 1, call)
+            i = next(i for i, s in enumerate(new_steps) if s is target) + 1
+            # WHY: API の呼出の直後には受信の記録が付くので、その後に入れる(間に割り込むと、受信より先に操作を記録する順になる)
+            if target.get("kind") == "backend_call" and 6 in ops:
+                i += 1
+            new_steps.insert(i, call)
         fp["steps"] = _renumber(new_steps + tail)
         count += 1
     return count
@@ -400,6 +404,11 @@ def selftest():
         assert "[ERROR]" in str(e), e
     else:
         raise AssertionError("配列の当たらない after で止まらない")
+    # after が API の呼出に当たるときは、受信の記録の後に入る
+    d4 = {"trigger_groups": d2["trigger_groups"],
+          "front_processes": [{"process_id": "F001", "steps": [{"kind": "backend_call", "description": "検索する"}]}]}
+    insert_logging_calls_into_front_processes(d4, {1: {"no": 1, "position_by_event": {"EV05": {"after": "検索"}}}, 6: {"no": 6}})
+    assert [s.get("observation_no") for s in d4["front_processes"][0]["steps"]] == [None, 6, 1], d4
     used, unused = format_id("logging", 1), format_id("logging", 8)
     data["common_logging_processes"] = [{"process_id": used}, {"process_id": unused, "triggered_when": "確定後"}]
     _fill_called_by(data, {"F001": "FR1", "F002": "FR2"})
