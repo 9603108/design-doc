@@ -595,7 +595,7 @@ def _auto_process_structure(feature_name: str = None, max_cells: int = 8):
             cells[-1].append(f"be{i}")
     grid = {"grid": {"from": "accept", "columns": 1 if len(cells) == 1 else 2 if len(cells) <= 4 else 3,
                      "cells": cells, "side": [], "return_label": "処理後: 受付へ戻る(画面残留時)"}} if cells else {}
-    note = "上図は画面の表示から操作の受付までの流れと、主な操作が呼ぶ処理を示します。"
+    note = "次の図は画面の表示から操作の受付までの流れと、主な操作が呼ぶ処理を示します。"
     if sum(len(v) for _, v in shown) < len(ops):
         note += "画面内だけの操作は4章に記載します。"
     return {"type": "flowchart", "title": "処理構成図", "doc_section": "§2.1",

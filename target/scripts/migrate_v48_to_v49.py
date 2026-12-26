@@ -138,6 +138,7 @@ def migrate_response_to_screen_mapping(data: dict, item_lookup: dict) -> int:
               元の backend_processes[].response_spec.response_to_screen_mapping[] は削除（責務を front 側に移譲）。
               api_spec[].response_mapping_skip_events(イベントコードの配列)を書いた API は、そのイベントで起動する
               処理には入れない(同じ API でも応答を画面に写さない呼び方があるため)。
+              写しの行(response_to_screen_mapping[].skip_events)に書くと、そのイベントの処理ではその行だけを除く。
     返り値: 挿入した response_mapping step の総数
     """
     inserted = 0
@@ -146,7 +147,9 @@ def migrate_response_to_screen_mapping(data: dict, item_lookup: dict) -> int:
                         for a in data.get("api_spec", []) or [] if a.get("response_mapping_skip_events")}
     skip_by_backend = {}
     codes_by_front = {}
-    if skip_by_endpoint:
+    row_skips = any(m.get("skip_events") for bp in data.get("backend_processes", [])
+                    for m in (bp.get("response_spec") or {}).get("response_to_screen_mapping") or [])
+    if skip_by_endpoint or row_skips:
         # WHY: front_processes はイベントコードを持たないので、観測点ログの絞り込みと同じ引き方を使う
         from apply_logging_steps import _front_event_codes
         codes_by_front = _front_event_codes(data)
@@ -170,6 +173,8 @@ def migrate_response_to_screen_mapping(data: dict, item_lookup: dict) -> int:
             # WHY: 同名の表示行の番目を残す。前段(_compose_response)が入れたもので、移動後も find_item_no と同じ番号で結べるように持つ
             if m.get("screen_item_nth"):
                 entry["screen_item_nth"] = m["screen_item_nth"]
+            if m.get("skip_events"):
+                entry["skip_events"] = m["skip_events"]  # 挿入時に処理ごとの除外に使い、出力の写し行からは外す
             enriched.append(entry)
         backend_to_mapping[bid] = enriched
         ep = bp.get("endpoint") or {}
@@ -208,6 +213,12 @@ def migrate_response_to_screen_mapping(data: dict, item_lookup: dict) -> int:
                     nrm = steps[next_idx].get("response_mapping") or {}
                     if nrm.get("backend_id") == bid:
                         continue
+                # このイベントで除く行(skip_events)を外す。全部除かれた処理には写し行を入れない
+                codes = codes_by_front.get(fp.get("process_id"), set())
+                mappings = [{k: v for k, v in m.items() if k != "skip_events"} for m in backend_to_mapping[bid]
+                            if not codes & set(m.get("skip_events") or [])]
+                if not mappings:
+                    continue
                 # 新 step を挿入
                 new_steps.append({
                     "step_no": None,  # 後段 renumber で再採番
@@ -215,7 +226,7 @@ def migrate_response_to_screen_mapping(data: dict, item_lookup: dict) -> int:
                     "description": f"[{bid}] のレスポンスを画面項目にマッピング",
                     "response_mapping": {
                         "backend_id": bid,
-                        "mappings": backend_to_mapping[bid]
+                        "mappings": mappings
                     }
                 })
                 existing_mapping_bids.add(bid)
@@ -460,6 +471,18 @@ def selftest() -> int:
     migrate_response_to_screen_mapping(skip_data, lookup)
     got = [len(f["steps"]) for f in skip_data["front_processes"]]
     check(got == [2, 1], f"指定イベント(FR2)には写し行を入れず FR1 には入れる: {got}")
+
+    # 行の skip_events: 当たるイベント(FR2)ではその行だけを除き、外れ(FR1)は全行。skip_events は出力に残さない
+    row_data = {
+        "events": skip_data["events"], "trigger_groups": skip_data["trigger_groups"],
+        "backend_processes": [{"process_id": "BE1", "response_spec": {"response_to_screen_mapping": [
+            dict(base, transform="a"), dict(base, transform="b", skip_events=["E2"])]}}],
+        "front_processes": [{"process_id": p, "steps": [{"kind": "backend_call", "backend_call": {"backend_id": "BE1"}}]}
+                            for p in ("FR1", "FR2")],
+    }
+    migrate_response_to_screen_mapping(row_data, lookup)
+    got = [[(m["transform"], "skip_events" in m) for m in f["steps"][1]["response_mapping"]["mappings"]] for f in row_data["front_processes"]]
+    check(got == [[("a", False), ("b", False)], [("a", False)]], f"行の skip_events は当たる処理だけ除く: {got}")
 
     # U4(N7): 並行の取得の並び。response_mapping が入った後の並びで、開始時・呼出を先に、応答側を後にまとめる
     def _st(d):

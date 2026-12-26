@@ -842,13 +842,17 @@ function buildFigureCaption(chapterNo, title) {
 // B4（2026-07-19）: screen_transition（画面遷移図）/ data_flow（データフロー図）を追加。17_構成図生成.md
 //  「対象となる図」カタログの当該2行に対応。sectionProcessFlow §2.3 / sectionDbOperations §5.6冒頭から参照される。
 const FIGURE_READING_NOTES = {
-  process_structure: '上図は画面操作から処理完了までの一連の流れを、開始から終了まで上から下に示します。',
-  ipo_flowchart: '上図は画面操作・フロント処理・バックエンド処理・DB操作の対応関係を、シナリオ単位に矢印でまとめたものです。',
-  screen_structure: '上図は当画面の論理的なエリア構成（配置ブロック）を示します。実際の画面デザインとは異なる場合があります。',
-  derivation_chain: '上図は入力値から最終結果までの計算過程を、各計算式の適用順に矢印で示します。',
-  screen_transition: '上図は当画面から遷移可能な画面と、遷移のきっかけとなる画面操作の対応関係を矢印で示します。',
-  data_flow: '上図は画面・API・DBテーブルの間でデータがどのように受け渡されるかを、テーブル単位に矢印でまとめたものです。'
+  process_structure: '次の図は画面操作から処理完了までの一連の流れを、開始から終了まで上から下に示します。',
+  ipo_flowchart: '次の図は画面操作・フロント処理・バックエンド処理・DB操作の対応関係を、シナリオ単位に矢印でまとめたものです。',
+  screen_structure: '次の図は当画面の論理的なエリア構成（配置ブロック）を示します。実際の画面デザインとは異なる場合があります。',
+  derivation_chain: '次の図は入力値から最終結果までの計算過程を、各計算式の適用順に矢印で示します。',
+  screen_transition: '次の図は当画面から遷移可能な画面と、遷移のきっかけとなる画面操作の対応関係を矢印で示します。',
+  data_flow: '次の図は画面・API・DBテーブルの間でデータがどのように受け渡されるかを、テーブル単位に矢印でまとめたものです。'
 };
+
+// WHY: 説明文は定型文も中間JSON の reading_note も、置く位置(図の前か後)で指し方が変わるので、置く側でそろえる
+const noteBeforeFigure = s => String(s || '').replace(/^上図は/, '次の図は');
+const noteAfterFigure = s => String(s || '').replace(/^次の図は/, '上図は');
 
 /**
  * 目的: calculations[]/common_logic[] の各エントリ（no + name）に対応する derivation_chain 図を検索する。
@@ -930,7 +934,7 @@ function buildDerivationChainEmbed(diagram, chapterNo) {
     ];
     // B3（2026-07-19）: diagram.reading_note が指定されていれば FIGURE_READING_NOTES の汎用文の代わりに使用、
     //  未指定なら従来通り FIGURE_READING_NOTES.derivation_chain にフォールバック。
-    const readingNote = diagram.reading_note || FIGURE_READING_NOTES.derivation_chain;
+    const readingNote = noteAfterFigure(diagram.reading_note || FIGURE_READING_NOTES.derivation_chain);
     if (readingNote) {
       blocks.push(p(readingNote));
     }
@@ -1082,6 +1086,14 @@ function buildTable(headers, rows, colRatios, opts = {}) {
   // 端数を最終列に寄せる
   const sumWidths = colWidths.reduce((a, b) => a + b, 0);
   colWidths[colWidths.length - 1] += (tableWidth - sumWidths);
+  // WHY: 画面項目・トリガーの番号(IT172 など5文字)が2行に折れないよう、番号列の幅の下限を確保して最も広い列から引く
+  if (!MAUI && rows.some(r => /^(IT|TR)\d+$/.test(r[0])) && colWidths[0] < 800) {
+    const widest = colWidths.indexOf(Math.max(...colWidths));
+    colWidths[widest] -= 800 - colWidths[0];
+    colWidths[0] = 800;
+  }
+  // WHY: 行をページの途中で割らない。1ページより高くなり得る長文の行がある表は除く。MAUI は出力を変えない
+  const cantSplit = !MAUI && !rows.some(r => r.some(c => typeof c === 'string' && c.length > 800));
 
   // B2（2026-07-19）: headers に {label,span[,children]} オブジェクトが含まれるかで単一階層/2階層ヘッダーを分岐。
   // 意味合い: 既存呼出元（文字列配列のみ）は完全に従来のヘッダー行1本のまま（後方互換必須）。トリガー一覧・
@@ -1152,6 +1164,7 @@ function buildTable(headers, rows, colRatios, opts = {}) {
   const dataRows = rows.map((row, rowIndex) => {
     const fill = rowFill(row, rowIndex);
     return new TableRow({
+      ...(cantSplit ? { cantSplit: true } : {}),
       children: row.map((cell, i) => {
         // 既に TableCell インスタンス (tdCellWithDetails 等で生成) ならそのまま使う
         if (cell && typeof cell === 'object' && cell.constructor && cell.constructor.name === 'TableCell') {
@@ -1429,7 +1442,7 @@ function sectionProcessFlow(data) {
         const fig = buildFigureCaption('2', processStructureCaptionTitle);
         result.push(...lead(`業務フローの全体像を${fig.label}に示します。`));
         // B3（2026-07-19）: diagram.reading_note があれば FIGURE_READING_NOTES の代わりに使用。説明文は図の前に置く
-        const processStructureReadingNote = diagram.reading_note || FIGURE_READING_NOTES.process_structure;
+        const processStructureReadingNote = noteBeforeFigure(diagram.reading_note || FIGURE_READING_NOTES.process_structure);
         if (processStructureReadingNote) {
           result.push(...lead(processStructureReadingNote));
         }
@@ -1477,7 +1490,7 @@ function sectionProcessFlow(data) {
         }));
         result.push(fig.paragraph);
         // B3（2026-07-19）: diagram.reading_note があれば FIGURE_READING_NOTES の代わりに使用。
-        const ipoReadingNote = ipoDiagram.reading_note || FIGURE_READING_NOTES.ipo_flowchart;
+        const ipoReadingNote = noteAfterFigure(ipoDiagram.reading_note || FIGURE_READING_NOTES.ipo_flowchart);
         if (ipoReadingNote) {
           result.push(p(ipoReadingNote));
         }
@@ -1506,7 +1519,7 @@ function sectionProcessFlow(data) {
       // B3系と同様: diagram.caption / diagram.reading_note があれば優先使用、未指定なら title / FIGURE_READING_NOTES にフォールバック。
       const transitionCaptionTitle = transitionDiagram.caption || transitionDiagram.title || '画面遷移図';
       const fig = buildFigureCaption('2', transitionCaptionTitle);
-      const transitionReadingNote = transitionDiagram.reading_note || FIGURE_READING_NOTES.screen_transition;
+      const transitionReadingNote = noteAfterFigure(transitionDiagram.reading_note || FIGURE_READING_NOTES.screen_transition);
       result.push(h3('2.3 画面遷移図'));
       result.push(p('当画面から遷移可能な画面と、遷移のきっかけとなる画面操作の対応関係を示します。'));
       result.push(p(`画面遷移の流れを${fig.label}に示します。`));
@@ -1573,7 +1586,7 @@ function sectionScreenLayout(sl, data) {
       const displayWidth = (diagram.embed_size && diagram.embed_size.width_px) || 640;
       const { width: w, height: h } = calcAspectFit(diagram.png_path, displayWidth, MAUI ? undefined : FIGURE_MAX_HEIGHT_PX);
       // B3（2026-07-19）: diagram.reading_note があれば FIGURE_READING_NOTES の代わりに使用。説明文は図の前に置く
-      const screenStructureReadingNote = diagram.reading_note || FIGURE_READING_NOTES.screen_structure;
+      const screenStructureReadingNote = noteBeforeFigure(diagram.reading_note || FIGURE_READING_NOTES.screen_structure);
       if (screenStructureReadingNote) {
         figure.push(...lead(screenStructureReadingNote));
       }
@@ -1857,6 +1870,9 @@ function sectionTriggerGroups(data) {
   //          → レビュー指摘「エリアごとに分けたほうが見やすい」への対応で、location[1] のエリア名から area_no を引いて分割
   const areas = (data.screen_layout && data.screen_layout.areas) || [];
   const areaByName = new Map(areas.map(a => [a.area_name, a]));
+  // WHY: 1つのイベントが複数の画面項目から起きるとき、表は代表の1項目しか持たないので、ほかにも在ることを足す
+  const layoutItems = (data.screen_layout && data.screen_layout.items) || [];
+  const sharedEvent = ref => !MAUI && ref && layoutItems.filter(i => i.event_ref === ref).length > 1;
 
   // B2（2026-07-19）: トリガー一覧の表キャプションは章内で最初に描画される1表にのみ付与する
   // （画面操作/自動/外部の全エリア・全分類に付与すると数十表規模でノイズになるため）。
@@ -1899,7 +1915,7 @@ function sectionTriggerGroups(data) {
             : MAUI && /「\.」キー|端末戻る/.test(t.action || '') ? '画面全体' : '';
           return [
             String(t.trigger_no || ''),
-            detail,
+            detail && sharedEvent(t.event_ref) && !/「はい」/.test(detail) ? `${detail}(ほか、イベントNo が ${t.event_ref} の項目)` : detail,
             t.action || '',
             formatTriggerDispatch(t, frontMap)
           ];
@@ -3680,7 +3696,7 @@ function sectionDbOperations(dbOps, maps, data, opts = {}) {
       const { width: w, height: h } = calcAspectFit(dataFlowDiagram.png_path, displayWidth);
       const dataFlowCaptionTitle = dataFlowDiagram.caption || dataFlowDiagram.title || 'データフロー図';
       const fig = buildFigureCaption(chapterNo, dataFlowCaptionTitle);
-      const dataFlowReadingNote = dataFlowDiagram.reading_note || FIGURE_READING_NOTES.data_flow;
+      const dataFlowReadingNote = noteAfterFigure(dataFlowDiagram.reading_note || FIGURE_READING_NOTES.data_flow);
       blocks.push(p(`画面・API・DBテーブル間のデータの流れを${fig.label}に示します。`));
       blocks.push(new Paragraph({
         alignment: AlignmentType.CENTER,
@@ -4351,7 +4367,9 @@ function sectionCommonLogic(commonLogic, opts = {}) {
       } else {
         // 断片の書式 {condition, message} も受ける。本文が messages[] と一致すればメッセージIDを出す
         const errRows = cl.errors.map((e, i) => {
-          const hit = e.message && _messages.find(m => m.message === e.message);
+          // WHY: 断片は差し込みを（利用者名）、messages は {利用者名} と書くので、括弧の形をそろえて比べる
+          const norm = s => String(s).replace(/[{（]([^{}（）]*)[}）]/g, '{$1}');
+          const hit = e.message && _messages.find(m => m.message && norm(m.message) === norm(e.message));
           return [String(e.local_no || i + 1), e.condition || '', e.message || '',
             e.message_ref || (hit ? hit.message_id : ''), e.business_reason || ''];
         });

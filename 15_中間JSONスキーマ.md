@@ -737,7 +737,7 @@ INSERT/UPDATE/DELETE の場合:
 - `execute_when`（任意、文字列）: その DB 操作を実行する条件。無ければ無条件。`backend_processes[].processing[].db_op_detail.execute_when` に写る
 - `order_by_note`（任意、文字列）: 並び順の説明と取得件数(LIMIT・OFFSET)。docx では並び順の表の下の段落に出す。`order_by[].when` は、並べ替えそのものに条件があるときだけ書く
 - screen_config の `example_overrides`: `{項目名: 例示値}`。書いてあれば、その項目の例示値は型の見本値より優先する(例示値の出典の検査も通す)
-- project_config の `logging.observation_points[].position_by_event`: 値は `"end"` か `{"after": "手順の文の一部"}`。後者はその文を含む手順の直後に入れる(当たらないときは ERROR)
+- project_config の `logging.observation_points[].position_by_event`: キーは event_code、または処理の ID か name(ID・name が優先)。値は `"start"`・`"end"`・`{"after": "手順の文の一部"}` か、その配列(1つの処理に複数回入る)。`after` はその文を含む手順の直後に入れる(当たらないときは ERROR)。`when` があれば呼出の手順の文の頭に付ける(例 `{"after": "1件以上", "when": "検索に成功した場合は"}`)
 - フロント受信記録の観測点は、API 実行の直後、画面項目マッピングの前に入れる
 - project_config の `step_kind_keywords`: `branch`・`calculation` のほか `screen_update`(画面更新)・`state_update`(状態更新)などの種別の語を書ける
 - `group_by[]`(任意): `{ logical_table, logical_column, when? }`。`when` は分岐で変わるときの条件(例: `group = register`)。docx の DB 問合せに「グルーピング」の表で出る
@@ -891,7 +891,7 @@ SPA構成時のみ。詳細は 12_API仕様.md 参照。`related_db_operations` 
 
 `flow`（任意、文字列の配列）: サーバー側の処理の順（ロック確認、入力検査、書き込みなしの戻り、確定と取り消し、監査、キャッシュ削除など）。1要素1文。`backend_processes[].flow` に写る。
 
-`response_mapping_skip_events`（任意、イベントコードの配列）: イベントコードは `events[].legacy_event_code` の値で書く。書くと、そのイベントで起動するフロント処理には、この API の応答の画面への写し行（response_mapping）を入れない。書かなければ、すべての呼出元に入る。
+`response_mapping_skip_events`（任意、イベントコードの配列）: イベントコードは `events[].legacy_event_code` の値で書く。書くと、そのイベントで起動するフロント処理には、この API の応答の画面への写し行（response_mapping）を入れない。書かなければ、すべての呼出元に入る。写しの行(`response_to_screen_mapping[].skip_events`)に同じ形で書くと、そのイベントの処理ではその行だけを除く。
 
 `error_patterns[].message_id` と `messages[].emitted_by_api` は、空なら合成の `_compose_message_links.py` が `display` と `message` の一致で埋める（2件以上に当たるときは埋めず WARN）。
 

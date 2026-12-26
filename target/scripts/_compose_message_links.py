@@ -28,7 +28,10 @@ def fill(out, log):
     for action, e in errors:
         if e.get("message_id"):
             continue
-        ids = sorted({m["message_id"] for m in messages if m.get("message_id") and _same(e.get("display"), m.get("message"))})
+        # WHY: 「{項目名}が未入力です」のような汎用文も差し込みで当たるので、本文がそのまま一致する行があればそれを採る
+        display = str(e.get("display") or "").strip()
+        ids = sorted({m["message_id"] for m in messages if m.get("message_id") and display and str(m.get("message") or "").strip() == display})
+        ids = ids or sorted({m["message_id"] for m in messages if m.get("message_id") and _same(e.get("display"), m.get("message"))})
         if len(ids) == 1:
             e["message_id"] = ids[0]
         elif ids:
@@ -61,6 +64,10 @@ def _selftest():
     log = []
     fill(two, log)
     assert "message_id" not in two["api_spec"][0]["error_patterns"][0] and len(log) == 1, log
+    both = {"api_spec": [{"action": "a", "error_patterns": [{"display": "コードが未入力です"}]}],
+            "messages": [{"message_id": "MSE00001", "message": "コードが未入力です"}, {"message_id": "MSE00002", "message": "{項目名}が未入力です"}]}
+    fill(both, [])
+    assert both["api_spec"][0]["error_patterns"][0]["message_id"] == "MSE00001", both
     print("[selftest OK] _compose_message_links (本文の一致で message_id と emitted_by_api を結ぶ・2件以上は WARN)")
 
 

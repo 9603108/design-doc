@@ -188,8 +188,10 @@ def insert_logging_calls_into_front_processes(data: dict, op_map: dict):
     - backend_call kind の各 step 前に [L2] フロント→送信記録、後に [L6] フロント←受信記録
     - screen_update kind の最後の step 後に [L7] フロント処理記録
     - 末尾は何も挿入しない（[L8] は audit-logger 側、F00X からは直接呼ばない）
-    - 観測点に event_codes があれば、そのイベントの処理にだけ入れる。position_by_event が "end" のイベントの処理では末尾に、
-      {"after": 文の一部} のイベントの処理ではその文を含む最初の手順の直後に入れる(当たらなければ ERROR で止める)
+    - 観測点に event_codes があれば、そのイベントの処理にだけ入れる。
+    - position_by_event のキーは event_code、処理の ID、処理の name(ID・name が優先)。値は "start"(先頭)・"end"(末尾)・
+      {"after": 文の一部, "when": 文頭に付ける条件(任意)} か、その配列(配列は複数回入れる)。after はその文を含む
+      最初の手順の直後に入れる(当たらなければ ERROR で止める)
     """
     count = 0
     codes_by_front = _front_event_codes(data)
@@ -201,20 +203,25 @@ def insert_logging_calls_into_front_processes(data: dict, op_map: dict):
         # この処理に入れる観測点。event_codes の無い観測点は全部の処理に入れる
         ops = {n: op for n, op in op_map.items() if not op.get("event_codes") or codes & set(op["event_codes"])}
         tail = []
-        after = None  # (呼出 step, 直後に置く先の手順)。WHY: 記録の位置は処理の成否で決まるので、手順の文で指定する
+        afters = []  # (呼出 step, 直後に置く先の手順)。WHY: 記録の位置は処理の成否で決まるので、手順の文で指定する
         # v43: id_scheme.json 経由で呼出 ID 生成（旧ハードコード "L1"/"L2"/"L6"/"L7" 廃止）
-        # [LN] フロント操作記録 呼出（先頭。position_by_event が end のイベントは末尾）
+        # [LN] フロント操作記録 呼出（既定は先頭。position_by_event で位置と回数を変える）
         if 1 in ops:
-            call = _build_logging_call_step(format_id("logging", 1), 1, ops[1].get("label", ""))
-            positions = [(ops[1].get("position_by_event") or {}).get(c) for c in sorted(codes)]
-            pos = next((p for p in positions if p), None)
-            if isinstance(pos, dict):
-                target = next((s for s in steps if pos["after"] in str(s.get("description") or "")), None)
+            # WHY: 同じイベントから起動する処理が複数あるので、処理の ID・name の指定を event_code より先に引く
+            by_key = ops[1].get("position_by_event") or {}
+            keys = [fp.get("process_id"), fp.get("name")] + sorted(codes)
+            pos = next((by_key[k] for k in keys if by_key.get(k)), "start")
+            for p in pos if isinstance(pos, list) else [pos]:
+                call = _build_logging_call_step(format_id("logging", 1), 1, ops[1].get("label", ""))
+                if not isinstance(p, dict):
+                    (tail if p == "end" else new_steps).append(call)
+                    continue
+                target = next((s for s in steps if p["after"] in str(s.get("description") or "")), None)
                 if target is None:
-                    sys.exit(f"[ERROR] position_by_event の after が当たりません: {fp.get('process_id')} 「{pos['after']}」")
-                after = (call, target)
-            else:
-                (tail if pos == "end" else new_steps).append(call)
+                    sys.exit(f"[ERROR] position_by_event の after が当たりません: {fp.get('process_id')} 「{p['after']}」")
+                if p.get("when"):
+                    call["description"] = f"{p['when']} {call['description']}"
+                afters.append((call, target))
         last_screen_update_idx = None
         for s in steps:
             kind = s.get("kind", "")
@@ -227,8 +234,9 @@ def insert_logging_calls_into_front_processes(data: dict, op_map: dict):
                 last_screen_update_idx = len(new_steps) - 1
         if last_screen_update_idx is not None and 7 in ops:
             new_steps.insert(last_screen_update_idx + 1, _build_logging_call_step(format_id("logging", 7), 7, ops[7].get("label", "")))
-        if after:
-            new_steps.insert(next(i for i, s in enumerate(new_steps) if s is after[1]) + 1, after[0])
+        # 後ろから入れる。WHY: 同じ手順の直後に複数あるとき、書いた順を保つ
+        for call, target in reversed(afters):
+            new_steps.insert(next(i for i, s in enumerate(new_steps) if s is target) + 1, call)
         fp["steps"] = _renumber(new_steps + tail)
         count += 1
     return count
@@ -379,6 +387,19 @@ def selftest():
     else:
         raise AssertionError("当たらない after で止まらない")
     assert all(f["steps"][0]["kind"] == "logging_call" for f in data["front_processes"]), data
+    # 配列・when: name の指定が event_code より優先し、書いた順に複数入る。当たらない after は配列でも止まる
+    d3 = {"trigger_groups": d2["trigger_groups"],
+          "front_processes": [{"process_id": "F001", "name": "検索", "steps": [{"kind": "branch", "description": x} for x in ("移るだけ", "一覧を開く")]}]}
+    multi = ["start", {"after": "移るだけ"}, {"after": "一覧", "when": "成功した場合は"}, "end"]
+    insert_logging_calls_into_front_processes(d3, {1: {"no": 1, "position_by_event": {"EV05": "end", "検索": multi}}})
+    got3 = [(s["kind"] == "logging_call", s["description"].startswith("成功した場合は [")) for s in d3["front_processes"][0]["steps"]]
+    assert got3 == [(True, False), (False, False), (True, False), (False, False), (True, True), (True, False)], d3
+    try:
+        insert_logging_calls_into_front_processes(d3, {1: {"no": 1, "position_by_event": {"F001": [{"after": "無い文"}]}}})
+    except SystemExit as e:
+        assert "[ERROR]" in str(e), e
+    else:
+        raise AssertionError("配列の当たらない after で止まらない")
     used, unused = format_id("logging", 1), format_id("logging", 8)
     data["common_logging_processes"] = [{"process_id": used}, {"process_id": unused, "triggered_when": "確定後"}]
     _fill_called_by(data, {"F001": "FR1", "F002": "FR2"})
